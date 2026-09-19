@@ -1,0 +1,8 @@
+# Transcribe — runtime and test dependencies.
+# Install into /opt/anaconda3/bin/python3 (see PLAN.md §0).
+pyobjc-framework-Cocoa>=10.0
+pyobjc-framework-Quartz>=10.0
+websockets>=14
+sounddevice>=0.5
+numpy>=1.24
+pytest>=7.0

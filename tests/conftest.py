@@ -1,0 +1,14 @@
+"""Makes `import transcribe` work however pytest is invoked.
+
+`python3 -m pytest` puts the working directory on `sys.path`; a bare `pytest`
+does not. This keeps both working without installing the package.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
