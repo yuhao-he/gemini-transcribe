@@ -242,8 +242,9 @@ def test_esc_cancels_the_new_dictation_and_leaves_the_ended_one_alone(keys):
     assert not keys.audio.running
     # The pill goes back to what is still going on, with its own words.
     assert keys.state is State.PROCESSING
-    assert keys.overlay.names[-1] == "partial"
     assert keys.overlay.last("partial") == ("partial", "first words")
+    # It has been spoken into, so the pill does not start to follow again.
+    assert keys.overlay.names[-3:] == ["processing", "partial", "hold"]
 
     first.deliver(text="First sentence.")
     assert keys.paste.pasted == ["First sentence."]

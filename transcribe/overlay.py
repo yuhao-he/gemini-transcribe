@@ -1,5 +1,5 @@
-"""The pill overlay — a non-activating panel that follows the mouse, until
-it is clicked or dragged.
+"""The pill overlay — a non-activating panel that follows the mouse until the
+user starts to speak (or clicks or drags it), and then stays put.
 
 Ported from the Jot reference app's HUD:
   reference/jot/App/Sources/HUD/PillHUDController.swift
@@ -19,7 +19,9 @@ arithmetic that keeps all of that on screen is in `pill_layout.py`.
 The capsule can also be dragged: a press that moves more than a few points
 pins the pill and carries it with the pointer, and its release is not a click.
 
-A pill that tracks the pointer 1:1 can never be clicked, so it *rests* once
+The pill appears at the pointer and follows it only while nothing has been said
+yet; `hold_still()` then fixes it for the rest of that dictation. Until then, a
+pill that tracks the pointer 1:1 can never be clicked, so it *rests* once
 the pointer has been still for a moment and only follows again when the
 pointer leaves its neighbourhood. And because it sits beside the pointer, the
 panel ignores mouse events except while the pointer is actually over
@@ -861,6 +863,15 @@ class OverlayController:
         for name, callback in callbacks.items():
             if name in self._callbacks:
                 self._callbacks[name] = callback
+
+    def hold_still(self):
+        """Stop following the pointer until the next dictation.
+
+        The user has started to speak. Nothing opens, and the pill can still
+        be clicked and dragged.
+        """
+        if self._visible and self._state in (LISTENING, PROCESSING):
+            self._pin()
 
     def add_attachment(self, attachment_id, kind: str, label: str):
         """Show a chip for a finished capture."""

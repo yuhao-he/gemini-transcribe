@@ -1,9 +1,9 @@
 """Where the pill and its chips go. Pure arithmetic, no AppKit.
 
-The pill has two lives. Until it is clicked it *follows* the pointer; a click
-*pins* it to the screen so it can be used as a control, and from then on a
-tray of chips hangs off it: the two capture options, and one chip per
-screenshot or recording already taken.
+The pill has two lives. At first it *follows* the pointer; the user's first
+words, a click or a drag *pin* it to the screen. Pinned, it can carry a tray of
+chips: the two capture options, and one chip per screenshot or recording
+already taken.
 
 Everything on screen has to stay on screen. A pill pinned in a corner still
 has to show a full tray, so the tray flips above the capsule when there is no

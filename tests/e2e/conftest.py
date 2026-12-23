@@ -13,6 +13,7 @@ needs:
   * `test_live_verbatim.py`   — network + a Gemini API key (Settings or env).
   * `test_pill_real.py`       — a display. No permissions.
   * `test_selector_real.py`   — a display. No permissions.
+  * `test_hold_still_real.py` — network, a key and a display. No permissions.
   * `test_capture_real.py`    — **Screen Recording** for the app that launched
                                 pytest (Terminal, iTerm, …). The tests that
                                 decode recorded frames also need `ffmpeg`.
@@ -131,6 +132,36 @@ def visible_frame(nsapp):
     return (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height)
 
 
+class _Pointer:
+    """Replaces `NSEvent` inside overlay.py so a test can place the pointer.
+
+    Only the pointer is faked — moving the real one needs Accessibility and
+    would fight whoever is using the machine. Windows, layout, hit-testing
+    and event delivery are all real.
+    """
+
+    def __init__(self, x: float, y: float) -> None:
+        self.x, self.y = x, y
+
+    def mouseLocation(self):
+        from Foundation import NSMakePoint
+
+        return NSMakePoint(self.x, self.y)
+
+    def move(self, x: float, y: float) -> None:
+        self.x, self.y = x, y
+
+
+@pytest.fixture()
+def pointer(monkeypatch, visible_frame):
+    from transcribe import overlay
+
+    vx, vy, vw, vh = visible_frame
+    pointer = _Pointer(vx + vw / 2.0, vy + vh / 2.0)
+    monkeypatch.setattr(overlay, "NSEvent", pointer)
+    return pointer
+
+
 # --------------------------------------------------------------------------
 # Permissions and credentials
 # --------------------------------------------------------------------------
@@ -237,6 +268,29 @@ def clipboard():
         items.append(item)
     if items:
         general.writeObjects_(items)
+
+
+@pytest.fixture()
+def noted_pastes(nsapp, monkeypatch):
+    """The texts that would have been pasted, for tests without Accessibility.
+
+    ⌘V is noted instead of pressed, and the clipboard is a private one.
+    """
+    import AppKit
+
+    from transcribe import paste
+
+    board = AppKit.NSPasteboard.pasteboardWithUniqueName()
+    texts: list[str] = []
+
+    def note_command_v() -> bool:
+        texts.append(str(board.stringForType_("public.utf8-plain-text")))
+        return True
+
+    monkeypatch.setattr(paste, "_general_pasteboard", lambda: board)
+    monkeypatch.setattr(paste, "_post_command_v", note_command_v)
+    yield texts
+    board.releaseGlobally()
 
 
 def wait_for_the_users_clipboard(clipboard) -> None:

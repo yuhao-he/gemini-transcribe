@@ -52,6 +52,7 @@ from enum import Enum
 from typing import Any, Callable
 
 from transcribe import config
+from transcribe.audio import SpeechOnset
 from transcribe.hotkey import ESC_CANCELS, ESC_HOOKED, ESC_PASSES_THROUGH, Intent
 from transcribe.pill_layout import format_clock
 
@@ -126,6 +127,9 @@ class _Session:
     #: Set when the 10-minute cap, rather than the user, ended the recording.
     capped: bool = False
     partials: list[str] = field(default_factory=list)
+    #: The user has said something: the pill no longer follows the pointer.
+    spoke: bool = False
+    onset: SpeechOnset = field(default_factory=SpeechOnset)
     #: Finished captures, in the order they were taken: `(id, Capture)`.
     attachments: list[tuple[int, Any]] = field(default_factory=list)
     capture_phase: CapturePhase = CapturePhase.NONE
@@ -363,7 +367,9 @@ class DictationCoordinator:
             return
 
         try:
-            self._audio.start(session.handle.enqueue, self._level_offmain)
+            self._audio.start(
+                session.handle.enqueue, lambda level: self._level_offmain(session, level)
+            )
         except Exception as exc:  # AudioError and anything PortAudio throws
             log.exception("could not start the microphone")
             session.handle.abort()
@@ -441,13 +447,30 @@ class DictationCoordinator:
         """False once the user has cancelled it (or it has already landed)."""
         return session is self._session or session in self._pending
 
-    def _level_offmain(self, level: float) -> None:
+    def _level_offmain(self, session: _Session, level: float) -> None:
         """PortAudio's thread, 25 Hz."""
-        self._call_on_main(self._on_level, level)
+        self._call_on_main(self._on_level, session, level)
 
-    def _on_level(self, level: float) -> None:
+    def _on_level(self, session: _Session, level: float) -> None:
+        if session is not self._session:
+            return  # the last blocks of the dictation before this one
         if self._state in (State.LISTENING, State.PROCESSING):
             self._overlay.update_level(level)
+        if not session.spoke and session.onset.feed(level):
+            self._on_speech(session)
+
+    def _on_speech(self, session: _Session) -> None:
+        """The first sound of a dictation, or its first words.
+
+        From here on the user reads along, or points at what they are talking
+        about, and neither works with the pill in tow. It holds still until the
+        next dictation; it can still be clicked and dragged.
+        """
+        if session.spoke:
+            return
+        session.spoke = True
+        if session is self._session:
+            self._overlay.hold_still()
 
     def _on_partial_offmain(self, session: _Session, text: str) -> None:
         """The asyncio thread."""
@@ -459,6 +482,8 @@ class DictationCoordinator:
         session.partials.append(text)
         if session is self._session:
             self._overlay.update_partial(text)
+        if text.strip():
+            self._on_speech(session)  # said too softly for the level to show it
 
     def _on_live_error_offmain(self, session: _Session, message: str) -> None:
         """The asyncio thread. Only fatal start failures reach this."""
@@ -643,6 +668,8 @@ class DictationCoordinator:
         self._overlay.show_processing()
         if session.partials:
             self._overlay.update_partial(session.partials[-1])
+        if session.spoke:
+            self._overlay.hold_still()
         self._set_status("processing", STATUS_PROCESSING, dictating=False)
         self._engine.set_session_active(True)
 

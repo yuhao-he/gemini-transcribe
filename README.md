@@ -1,8 +1,8 @@
 # Transcribe
 
 A menu-bar dictation app for macOS, in Python. Tap a key, speak, and watch the
-live transcript in a small pill that follows your mouse; tap again and the
-text is pasted wherever your cursor is. Transcription is always Gemini 3.5
+live transcript in a small pill that appears next to your mouse; tap again and
+the text is pasted wherever your cursor is. Transcription is always Gemini 3.5
 Transcribe Live in VERBATIM mode: what you said, word for word.
 
 While you talk you can also **show**: click the pill to take a screenshot or
@@ -88,6 +88,10 @@ allowed.
 | **tap while recalling** | pastes the recalled transcript |
 | **Esc** | cancels what the pill is showing — nothing is pasted (except while the screen is being recorded: see below) |
 
+**The pill holds still once you speak.** It follows your pointer only until the
+first sound, then stays where it is until that dictation is done, so you can
+read along and point at things. You can still drag it out of the way.
+
 **You do not have to wait for the text.** Tap again the moment you have
 stopped, and the next dictation starts; the one before it lands at your cursor
 when it is ready, always in the order you spoke. Esc (or a double-tap) then
@@ -108,10 +112,10 @@ While the pill is listening it is also a button.
 
 0. **Drag the pill anywhere** — press on it and move. It stays where you drop
    it (a drag is never taken as a click).
-1. **Stop the pointer for a moment, then click the pill.** It normally trails
-   the pointer; once the pointer rests, the pill rests too and lets you walk
-   onto it. The click *pins* it where it is and opens two chips:
-   **Screenshot** and **Record**. Click the pill again to fold them away.
+1. **Click the pill.** If you have not said anything yet it still trails the
+   pointer: stop for a moment, and it lets you walk onto it. The click fixes it
+   where it is and opens two chips: **Screenshot** and **Record**. Click the
+   pill again to fold them away.
 2. **Pick one, then drag out an area** (or click once for the whole screen;
    Esc backs out of the selection without ending the dictation).
    - *Screenshot* is taken as soon as you let go.
@@ -204,6 +208,7 @@ tools/run_e2e.sh            # Transcribe itself may be running meanwhile
 |---|---|---|
 | `test_live_verbatim.py` | the Gemini endpoint, with a synthetic voice | network, API key |
 | `test_pill_real.py` | the pill window: clicks, chips, every screen edge | a display |
+| `test_hold_still_real.py` | the pill following the pointer until the first sound of a dictation and staying put after it, in the whole app with a Gemini session | network, API key, a display |
 | `test_selector_real.py` | the area selector; the area is reported only once the selector has left the screen | a display |
 | `test_capture_real.py` | ScreenCaptureKit stills and recordings, checked pixel by pixel and frame by frame; the selector never shows up in them | Screen Recording; `ffmpeg` to decode frames (`brew install ffmpeg`), else those two tests skip |
 | `test_paste_real.py` | ⌘V into a focused text box; reads back the transcript and the attached files | Accessibility |

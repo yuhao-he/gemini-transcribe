@@ -1,7 +1,7 @@
 # Transcribe — Python macOS dictation app (spec)
 
 A menu-bar dictation app for macOS in Python. Tap a hotkey, speak, watch the live
-transcript in a pill that follows the mouse, tap again to paste the polished text
+transcript in a pill next to the mouse, tap again to paste the polished text
 at the cursor. Always uses Gemini 3.5 Transcribe Live in VERBATIM mode.
 
 Design (colors, geometry, motion) is ported from the Jot reference app; the
@@ -47,7 +47,7 @@ transcribe/
   hotkey.py          HotkeySpec, HotkeyGrammar (pure), EventTapEngine (CGEventTap)
   paste.py           PasteInserter (clipboard swap + ⌘V + timed restore)
   history.py         HistoryStore (jsonl)
-  overlay.py         OverlayController (NSPanel that follows the mouse) + views
+  overlay.py         OverlayController (NSPanel next to the mouse) + views
   statusbar.py       StatusItemController (NSStatusItem + menu + animated glyph)
   settings_window.py SettingsWindowController (hotkey recorder + history table)
   coordinator.py     DictationCoordinator: the state machine that wires it all
@@ -288,7 +288,7 @@ Read `reference/jot/App/Sources/HUD/PillHUDController.swift`, `PillView.swift`,
 - Content: a root `NSView` (`wantsLayer`) hosting one capsule view. Fixed
   panel size 600×96; the capsule animates its own bounds inside it (Jot's
   approach, avoids window-frame animation jank).
-- **Follows the mouse.** While visible, a 60 Hz `NSTimer` reads
+- **Follows the mouse** until the user speaks (§13). A 60 Hz `NSTimer` reads
   `NSEvent.mouseLocation()` and places the capsule's anchor at
   `(mouse.x + 18, mouse.y - 18 - 48)` (below-right of the pointer; Cocoa
   coordinates, origin bottom-left). Clamp the capsule rectangle inside the
@@ -432,7 +432,8 @@ its text has landed, and the next may start at once. The invariants:
 - `BEGIN` (from grammar) or menu "Start Dictation":
   1. If no API key → `overlay.show_error("Set GEMINI_API_KEY and relaunch")`; stay IDLE; tell engine `reset()`.
   2. `handle = live.start_session(key, on_partial, on_error)`; start audio with
-     `on_chunk=handle.enqueue`, `on_level=overlay.update_level`;
+     `on_chunk=handle.enqueue`, `on_level=overlay.update_level` (its first sound
+     also calls `overlay.hold_still()`, §13);
      `overlay.show_listening()`; status `listening`; start a 1 Hz elapsed
      timer; `engine.set_session_active(True)`. → LISTENING.
 - `on_partial(text)` (hop to main): `overlay.update_partial(text)` if LISTENING or PROCESSING.
@@ -494,13 +495,21 @@ Supersedes §7 where they disagree: the pill is compact (28 pt tall, chips 22 pt
 takes clicks, and can be dragged: a press that moves more than 4 pt pins the
 pill and carries it with the pointer, and its release is not a click.
 
+- **Holding still** (`hold_still()`). The pill follows the pointer only until
+  the first sound of a dictation, and then stays put until the next one: the
+  user reads along, or points at things. `audio.SpeechOnset` decides, from the
+  waveform's levels: 6 dB above the quietest block so far, for 120 ms, which is
+  longer than a key click. The first partial with words in it counts as well,
+  for a voice too soft to show. Nothing opens, and it can still be clicked and
+  dragged.
 - **Pill as a control** (`overlay.py`, arithmetic in `pill_layout.py`). The
   panel ignores mouse events except while the pointer is over the capsule or a
-  chip. The pill *rests* after the pointer has been still 0.18 s so it can be
-  reached, and a click *pins* it. Pinned, it opens a tray of chips: the options
-  **Screenshot** / **Record**, plus one removable chip per finished capture.
-  The tray goes below the capsule, above it when there is no room, and
-  re-aligns horizontally — nothing may ever be clipped by a screen edge.
+  chip. While it follows, the pill *rests* after the pointer has been still
+  0.18 s so it can be reached, and a click *pins* it. Pinned, it opens a tray
+  of chips: the options **Screenshot** / **Record**, plus one removable chip
+  per finished capture. The tray goes below the capsule, above it when there is
+  no room, and re-aligns horizontally — nothing may ever be clipped by a screen
+  edge.
 - **Area selection** (`screen_ui.AreaSelector`): a dimmed, non-activating
   window on the pointer's screen; drag for a rectangle, click for the whole
   screen. Esc is delivered by the event tap (`ESC_HOOKED`).

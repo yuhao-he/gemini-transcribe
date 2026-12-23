@@ -10,36 +10,6 @@ from .conftest import pump
 from .harness import centre, send_click, send_mouse
 
 
-class _Pointer:
-    """Replaces `NSEvent` inside overlay.py so a test can place the pointer.
-
-    Only the pointer is faked — moving the real one needs Accessibility and
-    would fight whoever is using the machine. Windows, layout, hit-testing
-    and event delivery are all real.
-    """
-
-    def __init__(self, x: float, y: float) -> None:
-        self.x, self.y = x, y
-
-    def mouseLocation(self):
-        from Foundation import NSMakePoint
-
-        return NSMakePoint(self.x, self.y)
-
-    def move(self, x: float, y: float) -> None:
-        self.x, self.y = x, y
-
-
-@pytest.fixture()
-def pointer(monkeypatch, visible_frame):
-    from transcribe import overlay
-
-    vx, vy, vw, vh = visible_frame
-    pointer = _Pointer(vx + vw / 2.0, vy + vh / 2.0)
-    monkeypatch.setattr(overlay, "NSEvent", pointer)
-    return pointer
-
-
 @pytest.fixture()
 def pill(nsapp, pointer):
     from transcribe.overlay import OverlayController
@@ -102,6 +72,57 @@ def test_the_pill_is_compact_and_follows_the_pointer(pill, pointer):
     moved = pill.capsule_rect()
     assert (moved[0], moved[1]) == (x + 200, y - 120)
     assert not pill.is_pinned
+
+
+def test_once_you_speak_the_pill_holds_still(pill, pointer):
+    pill.show_listening()
+    pump(0.2)
+    pointer.move(pointer.x + 120, pointer.y + 60)
+    pump(0.1)
+    spot = pill.capsule_rect()[:2]
+    assert spot[0] == pointer.x + Metrics.ANCHOR_DX, "it follows until then"
+
+    pill.hold_still()
+    for _ in range(10):
+        pointer.move(pointer.x - 50, pointer.y + 20)
+        pump(0.03)
+        assert pill.capsule_rect()[:2] == spot
+
+    # Words make it wider, not wander.
+    narrow = pill.capsule_rect()[2]
+    pill.update_partial("words make the pill wider and nothing else")
+    pump(0.6)
+    assert pill.capsule_rect()[:2] == spot and pill.capsule_rect()[2] > narrow
+
+    # Nothing opened by itself, and it is still a button.
+    assert not pill.options_open and pill.chip_rects() == []
+    send_click(pill.panel, *centre(pill.capsule_rect()))
+    pump(0.1)
+    assert pill.options_open
+
+    pill.show_processing()
+    pill.show_final("words make the pill wider and nothing else")
+    pointer.move(pointer.x + 300, pointer.y - 100)
+    pump(0.3)
+    assert pill.capsule_rect()[:2] == spot
+
+    # The next dictation starts at the pointer again.
+    pill.show_listening()
+    pump(0.6)
+    assert pill.capsule_rect()[0] == pointer.x + Metrics.ANCHOR_DX
+
+
+@pytest.mark.parametrize("dx, dy", [(1, 1), (90, 1), (1, 0), (90, 0)])
+def test_a_held_pill_near_the_edge_still_shows_all_its_words(pill, pointer, visible_frame, dx, dy):
+    vx, vy, vw, vh = visible_frame
+    pointer.move(vx + vw - dx, vy + dy * (vh - 1))      # the two right-hand corners
+    pill.show_listening()
+    pump(0.2)
+    pill.hold_still()
+    pill.update_partial("there is no room to the right of the pointer for these words")
+    pump(0.6)
+    assert pill.capsule_rect()[2] >= Metrics.WIDTH_WITH_TEXT
+    assert within(pill.capsule_rect(), visible_frame)
 
 
 def test_a_click_only_lands_on_the_pill_never_beside_it(pill, pointer):

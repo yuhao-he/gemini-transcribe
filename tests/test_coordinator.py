@@ -195,6 +195,9 @@ class FakeOverlay:
     def hide(self, animated=True):
         self._record("hide", animated)
 
+    def hold_still(self):
+        self._record("hold")
+
     # -- captures ------------------------------------------------------------
 
     def show_hint(self, text, seconds=4.0):
@@ -465,6 +468,58 @@ def test_stale_partial_is_ignored(app):
 
     handle.emit_partial("too late")
     assert app.overlay.last("partial") is None
+
+
+def _hear(app, level, blocks=3):
+    for _ in range(blocks):
+        app.audio.on_level(level)
+
+
+def test_the_pill_holds_still_from_the_first_sound(app):
+    app.coordinator.handle_intent(Intent.BEGIN)
+    _hear(app, 0.0, blocks=50)
+    assert "hold" not in app.overlay.names, "nothing has been said yet"
+
+    _hear(app, 0.6)
+    assert app.overlay.names[-1] == "hold"
+
+    _hear(app, 0.6, blocks=50)
+    app.live.handle.emit_partial("hello")
+    assert app.overlay.names.count("hold") == 1
+
+
+def test_the_first_words_hold_the_pill_if_the_voice_was_too_soft(app):
+    app.coordinator.handle_intent(Intent.BEGIN)
+    app.live.handle.emit_partial(" ")
+    assert "hold" not in app.overlay.names
+    app.live.handle.emit_partial("hello")
+    assert app.overlay.names[-1] == "hold"
+
+
+def test_each_dictation_follows_the_pointer_until_it_is_spoken_into(app):
+    app.coordinator.handle_intent(Intent.BEGIN)
+    first_level = app.audio.on_level
+    _hear(app, 0.6)
+    app.coordinator.handle_intent(Intent.FINALIZE)
+    app.coordinator.handle_intent(Intent.BEGIN)
+    app.overlay.calls.clear()
+
+    # The end of the first dictation, late: its last blocks, its words.
+    for _ in range(5):
+        first_level(0.6)
+    app.live.handles[0].emit_partial("first words")
+    assert app.overlay.names == []
+
+    _hear(app, 0.6)
+    assert app.overlay.names[-1] == "hold"
+
+
+def test_late_words_of_a_soft_dictation_do_not_hold_the_next_ones_pill(app):
+    app.coordinator.handle_intent(Intent.BEGIN)
+    app.coordinator.handle_intent(Intent.FINALIZE)
+    app.coordinator.handle_intent(Intent.BEGIN)
+    app.live.handles[0].emit_partial("first words")
+    assert "hold" not in app.overlay.names
 
 
 def test_abort_accidental_is_a_silent_cancel(app):

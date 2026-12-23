@@ -3,8 +3,9 @@
 PLAN.md §2. One `sounddevice.RawInputStream` feeds two callbacks: raw PCM for
 the live socket and a 0…1 level for the waveform. The level curve is this
 app's own (a linear dBFS ramp) rather than Jot's compressive
-`AudioLevelCurve` (`reference/jot/JotCore/Sources/AudioEngine/AudioLevelCurve.swift`),
-because nothing downstream makes decisions from it — it only drives five bars.
+`AudioLevelCurve` (`reference/jot/JotCore/Sources/AudioEngine/AudioLevelCurve.swift`):
+equal steps are equal differences in loudness, which `SpeechOnset` relies on to
+tell a voice from the room it is in.
 
 `sounddevice` (and therefore PortAudio) is imported lazily inside `start()`,
 so importing this module costs nothing and works on a machine with no audio
@@ -71,6 +72,34 @@ def level_from_pcm(pcm: bytes) -> float:
     if rms <= 0.0:
         return 0.0
     return level_from_dbfs(20.0 * math.log10(rms))
+
+
+class SpeechOnset:
+    """Notices that someone has started to talk, from the level of each block.
+
+    Loud is relative: what counts is a rise above the quietest block so far,
+    so a fan or a café is not speech, and a soft voice in a quiet room is. It
+    also has to last: a key click fills one or two blocks, a syllable more.
+    """
+
+    #: How far a voice stands out from the room, on the 0…1 ramp (6 dB).
+    RISE = 0.15
+    #: For how many blocks in a row (120 ms).
+    BLOCKS = 3
+    #: No room is taken to be louder than this (−36 dBFS), so that someone who
+    #: is already talking when the microphone opens is noticed as well.
+    LOUDEST_ROOM = 0.35
+
+    def __init__(self) -> None:
+        self._room = self.LOUDEST_ROOM
+        self._loud_blocks = 0
+
+    def feed(self, level: float) -> bool:
+        """Take the next block's level. True when that makes it speech."""
+        self._room = min(self._room, level)
+        loud = level >= self._room + self.RISE
+        self._loud_blocks = self._loud_blocks + 1 if loud else 0
+        return self._loud_blocks >= self.BLOCKS
 
 
 class AudioCapture:

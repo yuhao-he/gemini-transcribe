@@ -70,26 +70,12 @@ def _dictate_twice(app, tap, landed) -> None:
     assert len(app.history.all()) == 2
 
 
-def test_two_dictations_in_a_row(nsapp, api_key, say, tmp_path, monkeypatch):
-    import AppKit
-
-    from transcribe import paste
-
-    board = AppKit.NSPasteboard.pasteboardWithUniqueName()
-    pasted: list[str] = []
-
-    def note_command_v() -> bool:
-        pasted.append(str(board.stringForType_("public.utf8-plain-text")))
-        return True
-
-    monkeypatch.setattr(paste, "_general_pasteboard", lambda: board)
-    monkeypatch.setattr(paste, "_post_command_v", note_command_v)
+def test_two_dictations_in_a_row(nsapp, api_key, say, tmp_path, noted_pastes):
     app = build_app(tmp_path, [say(FIRST), say(SECOND)], api_key)
     try:
-        _dictate_twice(app, app.press_hotkey, lambda: " ".join(pasted))
+        _dictate_twice(app, app.press_hotkey, lambda: " ".join(noted_pastes))
     finally:
         app.close()
-        board.releaseGlobally()
 
 
 @pytest.fixture()
