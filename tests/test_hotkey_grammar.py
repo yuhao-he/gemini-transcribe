@@ -237,6 +237,19 @@ def test_reset_snaps_back_to_idle(grammar, clock):
     assert effects.disarm_timer is True
 
 
+def test_a_dictation_started_in_the_menu_is_stopped_by_the_first_tap(grammar):
+    # No time passes: not a double tap, however soon it comes.
+    assert grammar.assume_recording().disarm_timer is True
+    assert grammar.handle(GrammarEvent.HOTKEY_DOWN).intents == [Intent.FINALIZE]
+    assert grammar.is_idle
+
+
+def test_typing_into_a_dictation_started_in_the_menu_is_not_a_chord(grammar):
+    grammar.assume_recording()
+    assert grammar.handle(GrammarEvent.OTHER_KEY_DOWN).intents == []
+    assert grammar.handle(GrammarEvent.ESC_DOWN).intents == [Intent.CANCEL]
+
+
 def test_explicit_now_overrides_the_clock(grammar, clock):
     grammar.handle(GrammarEvent.HOTKEY_DOWN, now=100.0)
     assert grammar.handle(GrammarEvent.HOTKEY_DOWN, now=100.1).intents == [
@@ -317,3 +330,117 @@ def test_combo_flag_mask_covers_the_four_real_modifiers():
 def test_synthetic_tag_is_the_agreed_constant():
     # paste.py imports this; the tap filters on it.
     assert SYNTHETIC_TAG == 0x54524E53
+
+
+# --------------------------------------------------------------------------
+# Esc policy
+# --------------------------------------------------------------------------
+
+
+def test_esc_belongs_to_the_app_when_nothing_is_in_flight():
+    from transcribe.hotkey import (
+        ESC_ACTION_PASS,
+        ESC_CANCELS,
+        ESC_HOOKED,
+        ESC_PASSES_THROUGH,
+        escape_action,
+    )
+
+    # Whatever the policy says: a stale policy must never eat a keystroke.
+    for policy in (ESC_CANCELS, ESC_HOOKED, ESC_PASSES_THROUGH):
+        assert escape_action(policy, grammar_idle=True, session_active=False) == ESC_ACTION_PASS
+
+
+def test_esc_cancels_a_dictation_by_default():
+    from transcribe.hotkey import ESC_ACTION_CANCEL, ESC_ACTION_GRAMMAR, ESC_CANCELS, escape_action
+
+    assert escape_action(ESC_CANCELS, grammar_idle=False, session_active=True) == ESC_ACTION_GRAMMAR
+    # Processing/inserting: the grammar is idle, the session is not.
+    assert escape_action(ESC_CANCELS, grammar_idle=True, session_active=True) == ESC_ACTION_CANCEL
+
+
+def test_esc_is_not_ours_while_the_screen_is_being_recorded():
+    from transcribe.hotkey import ESC_ACTION_PASS, ESC_PASSES_THROUGH, escape_action
+
+    # The user is demonstrating another tool; its Esc must not end the take.
+    assert escape_action(ESC_PASSES_THROUGH, grammar_idle=False, session_active=True) == ESC_ACTION_PASS
+    assert escape_action(ESC_PASSES_THROUGH, grammar_idle=True, session_active=True) == ESC_ACTION_PASS
+
+
+def test_esc_goes_to_the_hook_while_an_area_is_being_selected():
+    from transcribe.hotkey import ESC_ACTION_HOOK, ESC_HOOKED, escape_action
+
+    assert escape_action(ESC_HOOKED, grammar_idle=False, session_active=True) == ESC_ACTION_HOOK
+
+
+@pytest.mark.parametrize("release", ["lost", "late"])
+def test_the_key_still_works_if_the_tap_was_off_when_it_came_up(monkeypatch, release):
+    """macOS can switch the tap off while the key is held, and the key-up is lost."""
+    Quartz = pytest.importorskip("Quartz")
+    from transcribe.hotkey import MODIFIER_FLAG_BY_KEYCODE, EventTapEngine
+
+    enabled = []
+    monkeypatch.setattr(Quartz, "CGEventTapEnable", lambda tap, on: enabled.append((tap, on)))
+    intents = []
+    engine = EventTapEngine(on_intent=intents.append)
+    engine._tap = "tap"
+    down = MODIFIER_FLAG_BY_KEYCODE[KEY_RIGHT_OPTION]
+
+    engine._handle_flags_changed("event", KEY_RIGHT_OPTION, down)
+    engine._revive("disabled by timeout")
+    assert enabled == [("tap", True)]
+    if release == "late":
+        engine._handle_flags_changed("event", KEY_RIGHT_OPTION, 0)
+    engine._grammar._started_at -= 5.0  # it is a while later
+    engine._handle_flags_changed("event", KEY_RIGHT_OPTION, down)
+
+    assert intents == [Intent.BEGIN, Intent.FINALIZE]
+
+
+def test_a_stopped_tap_is_destroyed_and_never_switched_back_on(monkeypatch):
+    """macOS reports our own switching-off like any other; reviving then would
+    leave a tap that nobody serves, holding on to every app's keystrokes."""
+    Quartz = pytest.importorskip("Quartz")
+    from transcribe.hotkey import EventTapEngine
+
+    calls = []
+    engine = EventTapEngine()
+
+    def enable(tap, on):
+        calls.append(("enable", tap, on))
+        if not on:  # what the tap thread does with the report, before stop() goes on
+            engine._handle_event(Quartz.kCGEventTapDisabledByUserInput, "event")
+
+    monkeypatch.setattr(Quartz, "CGEventTapEnable", enable)
+    monkeypatch.setattr(Quartz, "CFMachPortInvalidate", lambda tap: calls.append(("destroy", tap)))
+    engine._tap = "tap"
+    engine.stop()
+    engine.stop()
+
+    assert calls == [("enable", "tap", False), ("destroy", "tap")]
+
+
+@pytest.mark.parametrize("sync", ["reset", "assume_recording"])
+def test_telling_the_engine_also_calls_off_the_recall_timeout(sync):
+    from transcribe.hotkey import EventTapEngine
+
+    engine = EventTapEngine()
+    engine._arm_grammar_timer(60.0)
+    timer = engine._grammar_timer
+    getattr(engine, sync)()
+    assert engine._grammar_timer is None
+    timer.join(timeout=2.0)
+    assert not timer.is_alive()
+
+
+def test_engine_only_keeps_a_hook_for_the_hooked_policy():
+    from transcribe.hotkey import ESC_CANCELS, ESC_HOOKED, ESC_PASSES_THROUGH, EventTapEngine
+
+    engine = EventTapEngine()
+    hook = lambda: None  # noqa: E731
+    engine.set_escape_policy(ESC_HOOKED, hook)
+    assert engine._escape_hook is hook
+    engine.set_escape_policy(ESC_PASSES_THROUGH, hook)
+    assert engine._escape_hook is None and engine._escape_policy == ESC_PASSES_THROUGH
+    engine.set_escape_policy(ESC_CANCELS)
+    assert engine._escape_policy == ESC_CANCELS

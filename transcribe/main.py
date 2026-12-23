@@ -20,19 +20,24 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
+import threading
+from typing import Callable
 
 from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
 from PyObjCTools import AppHelper
 
 from transcribe import config
 from transcribe.audio import AudioCapture
+from transcribe.capture import ScreenCapturer
 from transcribe.coordinator import DictationCoordinator
 from transcribe.history import HistoryStore
 from transcribe.hotkey import EventTapEngine, HotkeySpec
 from transcribe.live_client import LiveRunner
 from transcribe.overlay import OverlayController
 from transcribe.paste import PasteInserter
+from transcribe.screen_ui import AreaSelector, PointerTrail, RegionFrame
 from transcribe.settings_window import SettingsWindowController
 from transcribe.statusbar import ATTENTION, StatusItemController
 
@@ -67,6 +72,78 @@ def accessibility_trusted(prompt: bool = False) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Ctrl+C
+# --------------------------------------------------------------------------
+
+#: Signals that quit the app the way the Quit menu item does: Ctrl+C in the
+#: launching terminal, and a plain `kill` / `pkill`.
+QUIT_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+#: Seconds a clean quit gets before the process is ended regardless.
+QUIT_GRACE = 5.0
+
+
+def install_quit_signals(
+    quit: Callable[[], None],
+    *,
+    register: Callable | None = None,
+    grace: float = QUIT_GRACE,
+    force_exit: Callable[[int], None] = os._exit,
+) -> Callable[[int], None]:
+    """Make Ctrl+C (and SIGTERM) run ``quit`` on the main thread.
+
+    The app spends its whole life inside `-[NSApplication run]`. Python only
+    runs its own signal handlers between bytecodes on the main thread, and an
+    idle menu-bar app runs no Python there at all, so a plain ``signal.signal``
+    handler — or Python's default KeyboardInterrupt — would wait indefinitely.
+    PyObjC's `MachSignals` turns the signal into a mach message on the main
+    run loop instead, so the handler runs at once.
+
+    (`AppHelper.runEventLoop(installInterrupt=True)` is meant to do this, but
+    only installs it when it creates `NSApplication` itself. This app creates
+    it first, so that flag was silently ignored and Ctrl+C did nothing.)
+
+    The first signal starts a clean quit. From then on the signals are back at
+    their default action, so a second Ctrl+C ends the process on the spot; and
+    a quit that is still running after ``grace`` seconds is forced.
+
+    Returns the handler, for tests. ``register`` defaults to
+    `MachSignals.signal`.
+    """
+    if register is None:
+        from PyObjCTools import MachSignals  # noqa: PLC0415 - needs a run loop
+
+        register = MachSignals.signal
+    state = {"quitting": False}
+
+    def handler(signum: int) -> None:
+        if state["quitting"]:
+            force_exit(128 + signum)
+            return
+        state["quitting"] = True
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        log.info("%s received — quitting (press Ctrl+C again to force it)", name)
+        for each in QUIT_SIGNALS:
+            signal.signal(each, signal.SIG_DFL)
+        watchdog = threading.Timer(grace, lambda: _force_quit(force_exit, signum))
+        watchdog.daemon = True
+        watchdog.start()
+        quit()
+
+    for each in QUIT_SIGNALS:
+        register(each, handler)
+    return handler
+
+
+def _force_quit(force_exit: Callable[[int], None], signum: int) -> None:
+    log.error("quitting took longer than %.0fs; forcing it", QUIT_GRACE)
+    force_exit(128 + signum)
+
+
+# --------------------------------------------------------------------------
 # The app
 # --------------------------------------------------------------------------
 
@@ -82,6 +159,10 @@ class App:
         self.audio = AudioCapture()
         self.paste = PasteInserter()
         self.overlay = OverlayController()
+        self.capture = ScreenCapturer()
+        self.selector = AreaSelector()
+        self.pointer = PointerTrail()
+        self.region_frame = RegionFrame()
 
         self.engine = EventTapEngine(spec=self.settings.hotkey)
 
@@ -108,6 +189,10 @@ class App:
             overlay=self.overlay,
             status=self.status,
             settings_window=self.settings_window,
+            capture=self.capture,
+            selector=self.selector,
+            pointer=self.pointer,
+            region_frame=self.region_frame,
             hotkey_display=self.settings.hotkey.display,
             api_key=lambda: config.resolve_api_key(self.settings),
         )
@@ -120,6 +205,12 @@ class App:
             on_open_history=lambda: self.open_settings("history"),
             on_open_settings=lambda: self.open_settings("general"),
             on_quit=self.quit,
+            on_stop_recording=self.coordinator.stop_recording,
+        )
+        self.overlay.set_callbacks(
+            on_capture_option=self.coordinator.capture_option,
+            on_stop_recording=self.coordinator.stop_recording,
+            on_remove_attachment=self.coordinator.remove_attachment,
         )
 
     # -- lifecycle ----------------------------------------------------------
@@ -132,6 +223,12 @@ class App:
         which is also where the "Open System Settings…" button lives.
         """
         self.live.start()
+        try:
+            removed = self.capture.prune()
+            if removed:
+                log.info("removed %d old capture(s)", removed)
+        except Exception:  # pragma: no cover - housekeeping must not stop launch
+            log.exception("could not prune old captures")
 
         if not accessibility_trusted():
             log.warning("Accessibility access has not been granted")
@@ -178,6 +275,10 @@ class App:
         """Release the devices. Safe to call twice."""
         for name, action in (
             ("event tap", self.engine.stop),
+            ("pointer", self.pointer.stop),
+            ("region frame", self.region_frame.hide),
+            ("area selector", self.selector.cancel),
+            ("screen recording", self.capture.discard_recording),
             ("audio", self.audio.close),
             ("live runner", self.live.stop),
             ("status item", self.status.teardown),
@@ -228,13 +329,14 @@ def main(argv: list[str] | None = None) -> int:
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     instance = App()
+    # Ctrl+C in the launching terminal quits like the menu's Quit item, which
+    # releases the tap, the microphone and any recording before terminating.
+    install_quit_signals(instance.quit)
     instance.start()
 
-    # `installInterrupt=True` makes ⌃C in the launching terminal unwind the
-    # run loop, so the `finally` below releases the tap and the microphone.
     log.info("entering the run loop")
     try:
-        AppHelper.runEventLoop(installInterrupt=True)
+        AppHelper.runEventLoop()
     finally:
         instance.shutdown()
     return 0

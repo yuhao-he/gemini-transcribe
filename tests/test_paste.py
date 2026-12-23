@@ -1,11 +1,14 @@
-"""The pure parts of the paste path.
+"""The paste path, without pressing a key or touching the user's clipboard.
 
-Everything that touches NSPasteboard or CGEvent is out of scope here (it needs
-a window server and Accessibility). What *is* testable, and is the piece that
-has historically been wrong, is the decision to restore the user's clipboard.
+The real ⌘V needs Accessibility and is tested end to end
+(`tests/e2e/test_paste_real.py`). Here: the decision to restore the user's
+clipboard, which has historically been the piece that is wrong, and what
+happens to it when several dictations land close together.
 """
 
 from __future__ import annotations
+
+import pytest
 
 from transcribe import paste
 from transcribe.hotkey import SYNTHETIC_TAG
@@ -88,3 +91,185 @@ def test_a_new_paste_supersedes_a_pending_restore():
     # A restore scheduled for the first generation is now a no-op: _restore
     # returns immediately when the token does not match.
     inserter._restore(first, [], MARK)  # would raise on AppKit import if it ran on
+
+
+# --------------------------------------------------------------------------
+# Captures: the paste plan and file URLs on a pasteboard
+# --------------------------------------------------------------------------
+
+
+def test_paste_plan_is_text_then_files():
+    from transcribe.paste import paste_plan
+
+    assert paste_plan("hello", ["/tmp/a.png", "/tmp/b.mp4"]) == [
+        ("text", "hello"),
+        ("files", ["/tmp/a.png", "/tmp/b.mp4"]),
+    ]
+
+
+def test_paste_plan_with_only_one_kind_of_content():
+    from transcribe.paste import paste_plan
+
+    assert paste_plan("hello") == [("text", "hello")]
+    assert paste_plan("", ["/tmp/a.png"]) == [("files", ["/tmp/a.png"])]
+    assert paste_plan("", []) == []
+
+
+def test_files_round_trip_through_a_real_pasteboard(tmp_path):
+    """Written the way Finder writes them, read the way a chat box reads them.
+
+    Uses a private, uniquely named pasteboard: the user's clipboard is never
+    touched by the unit tests.
+    """
+    AppKit = pytest.importorskip("AppKit")
+    from transcribe.paste import SESSION_MARKER_TYPE, read_files, write_files
+
+    shot = tmp_path / "Screenshot 1.png"
+    video = tmp_path / "Screen Recording 1.mp4"
+    shot.write_bytes(b"png")
+    video.write_bytes(b"mp4")
+
+    pasteboard = AppKit.NSPasteboard.pasteboardWithUniqueName()
+    try:
+        mark = write_files(pasteboard, [shot, video])
+
+        assert read_files(pasteboard) == [str(shot), str(video)]
+        # The legacy type older apps read is derived for free.
+        assert list(pasteboard.propertyListForType_("NSFilenamesPboardType")) == [str(shot), str(video)]
+        # No plain text rides along: an app offered both would paste the name.
+        assert pasteboard.stringForType_("public.utf8-plain-text") is None
+        # Our marker is on the first item, so the restore check recognises it.
+        assert pasteboard.pasteboardItems()[0].stringForType_(SESSION_MARKER_TYPE) == mark.marker
+        assert mark.change_count == pasteboard.changeCount()
+    finally:
+        pasteboard.releaseGlobally()
+
+
+# --------------------------------------------------------------------------
+# Two dictations landing close together
+# --------------------------------------------------------------------------
+
+TEXT = "public.utf8-plain-text"
+COPIED = "something the user copied"
+
+
+class Desk:
+    """A private pasteboard, a simulated clock, and a record of every ⌘V.
+
+    `PasteInserter` runs for real, against a real pasteboard — just not the
+    user's — and nothing is typed or waited for.
+    """
+
+    def __init__(self, monkeypatch, board):
+        self.board = board
+        self.now = 100.0
+        self.queue = []
+        self.pasted = []          # (seconds since the start, what ⌘V would paste)
+        self.can_post = True
+        monkeypatch.setattr(paste, "_general_pasteboard", lambda: board)
+        monkeypatch.setattr(paste, "_post_command_v", self._command_v)
+        monkeypatch.setattr(paste, "_schedule", self._schedule)
+        monkeypatch.setattr(paste.time, "monotonic", lambda: self.now)
+        self.user_copies(COPIED)
+
+    def _command_v(self):
+        if self.can_post:
+            names = [path.rsplit("/", 1)[-1] for path in paste.read_files(self.board)]
+            self.pasted.append((round(self.now - 100.0, 3), names or self.clipboard))
+        return self.can_post
+
+    def _schedule(self, delay, action):
+        self.queue.append((self.now + delay, len(self.queue), action))
+
+    def user_copies(self, text):
+        self.board.clearContents()
+        self.board.setString_forType_(text, TEXT)
+
+    @property
+    def clipboard(self):
+        text = self.board.stringForType_(TEXT)
+        return None if text is None else str(text)
+
+    def wait(self, seconds):
+        """Let the time pass, running whatever falls due in it, in order."""
+        end = self.now + seconds
+        while True:
+            due = sorted(item for item in self.queue if item[0] <= end)
+            if not due:
+                break
+            self.queue.remove(due[0])
+            self.now = due[0][0]
+            due[0][2]()
+        self.now = end
+
+
+@pytest.fixture()
+def desk(monkeypatch):
+    AppKit = pytest.importorskip("AppKit")
+    board = AppKit.NSPasteboard.pasteboardWithUniqueName()
+    yield Desk(monkeypatch, board)
+    board.releaseGlobally()
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.3, 1.0, 2.4, 2.6])
+def test_the_users_clipboard_survives_two_dictations(desk, gap):
+    inserter = paste.PasteInserter()
+    assert inserter.paste("first")
+    desk.wait(gap)
+    assert inserter.paste("second")
+    desk.wait(10.0)
+    assert [content for _, content in desk.pasted] == ["first", "second"]
+    assert desk.clipboard == COPIED
+
+
+def test_transcripts_landing_together_leave_the_app_time_to_read_each(desk):
+    inserter = paste.PasteInserter()
+    for word in ("one", "two", "three"):
+        assert inserter.paste(word)
+    desk.wait(10.0)
+    assert desk.pasted == [
+        (0.0, "one"),
+        (paste.PASTE_GAP, "two"),
+        (pytest.approx(2 * paste.PASTE_GAP), "three"),
+    ]
+    assert desk.clipboard == COPIED
+
+
+def test_the_next_transcript_does_not_cost_the_first_one_its_captures(desk, tmp_path):
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"png")
+    inserter = paste.PasteInserter()
+    assert inserter.paste("first", [shot])
+    desk.wait(0.3)
+    assert inserter.paste("second")
+    desk.wait(10.0)
+    assert [content for _, content in desk.pasted] == ["first", ["shot.png"], "second"]
+    assert desk.clipboard == COPIED
+
+
+def test_something_copied_between_two_dictations_is_what_comes_back(desk):
+    inserter = paste.PasteInserter()
+    inserter.paste("first")
+    desk.wait(1.0)
+    desk.user_copies("copied in between")
+    inserter.paste("second")
+    desk.wait(10.0)
+    assert desk.clipboard == "copied in between"
+
+
+def test_something_copied_after_the_last_dictation_is_left_alone(desk):
+    inserter = paste.PasteInserter()
+    inserter.paste("first")
+    inserter.paste("second")
+    desk.wait(1.0)
+    desk.user_copies("copied afterwards")
+    desk.wait(10.0)
+    assert desk.clipboard == "copied afterwards"
+
+
+def test_a_paste_that_could_not_be_sent_does_not_hold_up_the_next(desk):
+    inserter = paste.PasteInserter()
+    desk.can_post = False
+    assert inserter.paste("first") is False
+    assert desk.clipboard == "first"      # the fallback: press ⌘V yourself
+    assert inserter.paste("second") is False, "each one has to report its own failure"

@@ -1,0 +1,3 @@
+# Python rebuilds these by itself, and they contain local folder paths.
+__pycache__/
+*.pyc

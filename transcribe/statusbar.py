@@ -6,6 +6,11 @@ code as a template image so the menu bar can tint it).
 
 Contract: PLAN.md §8. The menu here is this app's, not Jot's; the glyph and its
 animation frames are Jot's.
+
+While the screen is being recorded a second, red item sits next to the glyph —
+a stop button with the elapsed time, like the system's own recording
+indicator. Clicking it stops the recording; so does "Stop Screen Recording" in
+the menu, and so does the pill.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from AppKit import (
     NSMenuItem,
     NSSquareStatusItemLength,
     NSStatusBar,
+    NSVariableStatusItemLength,
 )
 from Foundation import NSMakeRect, NSMakeSize, NSObject, NSTimer
 
@@ -66,6 +72,8 @@ class Glyph:
 class Titles:
     START = "Start Dictation"
     STOP = "Stop Dictation"
+    STOP_RECORDING = "Stop Screen Recording"
+    RECORDING_TOOLTIP = "Stop screen recording"
     PASTE_LAST = "Paste Last Transcript"
     HISTORY = "History…"
     SETTINGS = "Settings…"
@@ -114,6 +122,29 @@ def _glyph(bar_heights, dimmed=False, alphas=(1.0, 1.0, 1.0), badge=False):
     return image
 
 
+def _stop_glyph():
+    """The red "stop recording" mark: a ring around a rounded square.
+
+    Not a template image — it is meant to stay red in both menu-bar tints.
+    """
+    size = NSMakeSize(Glyph.SIZE, Glyph.SIZE)
+    image = NSImage.alloc().initWithSize_(size)
+    image.lockFocus()
+    red = NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 0.23, 0.19, 1.0)
+    ring = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(1.5, 1.5, 15.0, 15.0))
+    ring.setLineWidth_(1.5)
+    red.setStroke()
+    ring.stroke()
+    square = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(5.75, 5.75, 6.5, 6.5), 1.5, 1.5
+    )
+    red.setFill()
+    square.fill()
+    image.unlockFocus()
+    image.setTemplate_(False)
+    return image
+
+
 class _MenuTarget(NSObject):
     """Menu action target; every action is an injected Python callable."""
 
@@ -126,6 +157,9 @@ class _MenuTarget(NSObject):
 
     def toggleDictation_(self, sender):
         self._controller.invoke("on_toggle_dictation")
+
+    def stopRecording_(self, sender):
+        self._controller.invoke("on_stop_recording")
 
     def pasteLast_(self, sender):
         self._controller.invoke("on_paste_last")
@@ -153,8 +187,11 @@ class StatusItemController:
         on_open_history=None,
         on_open_settings=None,
         on_quit=None,
+        on_stop_recording=None,
     ):
+        self._recording_item = None
         self._callbacks = {
+            "on_stop_recording": on_stop_recording,
             "on_toggle_dictation": on_toggle_dictation,
             "on_paste_last": on_paste_last,
             "on_open_history": on_open_history,
@@ -188,6 +225,8 @@ class StatusItemController:
         menu.addItem_(self._status_item)
 
         self._toggle_item = self._add(menu, Titles.START, b"toggleDictation:", "")
+        self._stop_recording_item = self._add(menu, Titles.STOP_RECORDING, b"stopRecording:", "")
+        self._stop_recording_item.setHidden_(True)
         self._add(menu, Titles.PASTE_LAST, b"pasteLast:", "")
         menu.addItem_(NSMenuItem.separatorItem())
         self._add(menu, Titles.HISTORY, b"openHistory:", "")
@@ -237,6 +276,30 @@ class StatusItemController:
     def set_dictating(self, dictating):
         self._toggle_item.setTitle_(Titles.STOP if dictating else Titles.START)
 
+    @property
+    def recording(self) -> bool:
+        return self._recording_item is not None
+
+    def set_recording(self, recording):
+        """Show or remove the red stop button next to the glyph."""
+        recording = bool(recording)
+        self._stop_recording_item.setHidden_(not recording)
+        if recording == (self._recording_item is not None):
+            return
+        if not recording:
+            NSStatusBar.systemStatusBar().removeStatusItem_(self._recording_item)
+            self._recording_item = None
+            return
+        item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+        button = item.button()
+        if button is not None:
+            button.setImage_(_stop_glyph())
+            button.setToolTip_(Titles.RECORDING_TOOLTIP)
+            # No menu on this one: a plain click is the whole interaction.
+            button.setTarget_(self._target)
+            button.setAction_(b"stopRecording:")
+        self._recording_item = item
+
     def set_callbacks(self, **callbacks):
         for name, callback in callbacks.items():
             if name in self._callbacks:
@@ -244,6 +307,7 @@ class StatusItemController:
 
     def teardown(self):
         self._stop_timer()
+        self.set_recording(False)
         NSStatusBar.systemStatusBar().removeStatusItem_(self._item)
 
     # -- animation ---------------------------------------------------------

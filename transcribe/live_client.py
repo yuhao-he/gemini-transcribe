@@ -38,9 +38,10 @@ import asyncio
 import base64
 import json
 import logging
+import socket
 import threading
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Callable, Coroutine, Protocol
 
 log = logging.getLogger("transcribe.live_client")
 
@@ -50,11 +51,17 @@ ENDPOINT = (
 )
 MODEL = "gemini-3.5-transcribe-live"
 AUDIO_MIME = "audio/pcm;rate=16000"
+#: Word-for-word output; the server's other mode, SMART, rewrites for polish.
+TRANSCRIPTION_MODE = "VERBATIM"
 
 #: 16 kHz mono int16.
 BYTES_PER_SECOND = 32_000
 #: How much audio may sit unsent before the oldest is dropped (PLAN.md §1).
 BUFFER_SECONDS = 60.0
+
+#: How long to go on listening for text after the server says the turn is over.
+#: The text has always come first, in the same burst; this is only margin.
+TURN_OVER_GRACE = 0.5
 
 
 class LiveError(Exception):
@@ -84,9 +91,17 @@ class Partial(LiveEvent):
 
 @dataclass(frozen=True)
 class Final(LiveEvent):
-    """Authoritative text for a finished segment; already formatted in SMART mode."""
+    """Authoritative text for a finished segment (verbatim: as spoken)."""
 
     text: str
+
+
+@dataclass(frozen=True)
+class TurnOver(LiveEvent):
+    """The server is done with the turn we ended: any text has already been sent.
+
+    When nobody spoke this is the *only* answer — there is no empty transcript.
+    """
 
 
 @dataclass(frozen=True)
@@ -117,13 +132,14 @@ class LiveProtocol:
     def setup_frame(model: str = MODEL) -> dict[str, Any]:
         """The ONLY place a setup frame is constructed.
 
-        SMART is hard-coded; this app has no verbatim mode.
+        VERBATIM is hard-coded: the transcript is what was said, word for
+        word, with no rewriting. Dictation here often narrates a screen
+        recording, and a model that tidies the sentence can also drop the
+        half-sentence that explained the click.
 
-        **NEVER add `languageCodes` here.** Jot found that sending it next to
-        `mode: SMART` returns VERBATIM output with HTTP 200, no error and no
-        runtime signal of any kind — the formatting silently stops happening.
-        Omitting the field is also what the docs prescribe for automatic
-        language detection, so there is no cost to leaving it out.
+        **Do not add `languageCodes` here.** Omitting the field is what the
+        docs prescribe for automatic language detection, and Jot found that
+        sending it changes the transcription mode silently (HTTP 200, no error).
 
         Manual VAD is not optional: turn boundaries come from the hotkey, so
         server-side voice detection would cut turns whenever the user pauses
@@ -133,7 +149,7 @@ class LiveProtocol:
             "setup": {
                 "model": f"models/{model}",
                 "generationConfig": {"responseModalities": ["TEXT"]},
-                "inputAudioTranscription": {"mode": "SMART"},
+                "inputAudioTranscription": {"mode": TRANSCRIPTION_MODE},
                 "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
             }
         }
@@ -208,6 +224,11 @@ class LiveProtocol:
 
         if "goAway" in root or "go_away" in root:
             return GoAway()
+
+        # Last: a frame that also carries text is that text, first and foremost.
+        activity = root.get("voiceActivity", root.get("voice_activity"))
+        if isinstance(activity, dict) and activity.get("type") == "ACTIVITY_END":
+            return TurnOver()
         return None
 
 
@@ -404,6 +425,10 @@ class LiveSession:
         self._failure: str | None = None
         self._did_setup = False
         self._activity_end_flushed = False
+        #: Any words at all have come back, however tentative.
+        self._heard_words = False
+        #: Loop time at which the server closed a turn without a word in it.
+        self._turn_over_at: float | None = None
         self._closed = False
         #: Set once `start()` has resolved, either way. `finish()` waits on it
         #: so a stop that lands mid-handshake does not report "no setup".
@@ -445,7 +470,12 @@ class LiveSession:
             self._report_error(str(exc))
             raise
         except Exception as exc:  # network, DNS, TLS, protocol
-            message = f"connect failed: {exc}"
+            if isinstance(exc, socket.gaierror):
+                # DNS could not resolve the endpoint: the Mac is offline (or
+                # its resolver is down), which reads better than errno 8.
+                message = "connect failed: no internet connection"
+            else:
+                message = f"connect failed: {exc}"
             self._record_failure(message)
             await self._close()
             self._ready.set()
@@ -526,9 +556,16 @@ class LiveSession:
             if event is None or isinstance(event, SetupComplete):
                 continue
             if isinstance(event, Partial):
+                self._heard_words = True
                 self._emit_partial(event.text)
             elif isinstance(event, Final):
                 self._finals.append(event.text)
+            elif isinstance(event, TurnOver):
+                # Taken to mean "nobody spoke" only as the answer to our own
+                # activityEnd, and only if no words were heard. Otherwise a
+                # transcript is due, and this must not cut the wait for it short.
+                if self._activity_end_flushed and not self._heard_words:
+                    self._turn_over_at = asyncio.get_running_loop().time()
             elif isinstance(event, GoAway):
                 self._record_failure("server sent goAway")
                 return
@@ -538,6 +575,8 @@ class LiveSession:
 
     async def finish(self, deadline: float = 6.0) -> str:
         """End the turn and wait for the server's last word.
+
+        Returns "" when the server heard the whole turn and nobody spoke.
 
         Call only after the audio capture has stopped — key-up is not the end
         of speech and the tail is still being delivered.
@@ -580,6 +619,10 @@ class LiveSession:
         # A final may already have arrived. Otherwise wait, briefly.
         final_deadline = loop.time() + deadline
         while not self._finals and self._failure is None and loop.time() < final_deadline:
+            if self._turn_over_at is not None:
+                # Nothing was said. Waiting out the deadline would hold up the
+                # next dictation's text for seconds, for nothing.
+                final_deadline = min(final_deadline, self._turn_over_at + TURN_OVER_GRACE)
             await asyncio.sleep(0.03)
         dropped = self.buffer.did_drop
         dropped_chunks = self.buffer.dropped_chunks
@@ -590,10 +633,12 @@ class LiveSession:
 
         if failure:
             raise LiveError(failure)
-        if not finals:
+        if not finals and self._turn_over_at is None:
             raise LiveError("no final transcript before deadline")
         if dropped:
             raise LiveError(f"dropped {dropped_chunks} audio chunks — the stream is truncated")
+        if not finals:
+            return ""
         joined = " ".join(finals).strip()
         if not joined:
             raise LiveError("the final transcript was empty")
@@ -674,7 +719,8 @@ class LiveHandle:
         """Ask for the final transcript.
 
         `callback(text, error)` — exactly one of the two is None — is invoked
-        **on the asyncio thread**; the coordinator hops to main.
+        **on the asyncio thread**; the coordinator hops to main. It is always
+        invoked, exactly once: later dictations wait their turn behind this one.
         """
 
         async def run() -> None:
@@ -688,7 +734,8 @@ class LiveHandle:
             else:
                 _safe_call(callback, text, None)
 
-        self._schedule(run())
+        if not self._schedule(run()):
+            _safe_call(callback, None, "the connection is gone")
 
     def abort(self) -> None:
         """Tear down now. Idempotent and safe after `finish`."""
@@ -697,11 +744,15 @@ class LiveHandle:
         except RuntimeError:
             pass
 
-    def _schedule(self, coro: Awaitable[None]) -> None:
+    def _schedule(self, coro: Coroutine[Any, Any, None]) -> bool:
+        """Run ``coro`` on the live loop. False if that loop no longer exists."""
         try:
-            asyncio.run_coroutine_threadsafe(coro, self._loop)  # type: ignore[arg-type]
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError:
             log.warning("live loop is gone; dropping request")
+            coro.close()
+            return False
+        return True
 
 
 def _safe_call(callback: FinishCallback, text: str | None, error: str | None) -> None:

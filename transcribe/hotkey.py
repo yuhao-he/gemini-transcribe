@@ -294,6 +294,16 @@ class HotkeyGrammar:
         self._started_at = 0.0
         return Effects(disarm_timer=True)
 
+    def assume_recording(self) -> Effects:
+        """A dictation was started without the key (the menu): the next tap ends it.
+
+        It "started" infinitely long ago, so that tap is never read as the
+        second half of a double tap, nor the next letter as a chord.
+        """
+        self._state = GrammarState.RECORDING
+        self._started_at = float("-inf")
+        return Effects(disarm_timer=True)
+
     # -- the table --------------------------------------------------------
 
     def handle(self, event: GrammarEvent, now: float | None = None) -> Effects:
@@ -352,6 +362,43 @@ class HotkeyGrammar:
 
 
 # --------------------------------------------------------------------------
+# Esc policy (pure)
+# --------------------------------------------------------------------------
+
+#: Esc cancels the dictation (the rule everywhere except the two below).
+ESC_CANCELS = "cancels"
+#: Esc is not ours at all: it goes to the app the user is working in. Used
+#: while the screen is being recorded — the user is demonstrating some other
+#: tool, and that tool's Esc must not throw the recording away.
+ESC_PASSES_THROUGH = "passes_through"
+#: Esc is swallowed and handed to a hook instead of the grammar. Used while
+#: an area is being selected: Esc backs out of the selection, not the session.
+ESC_HOOKED = "hooked"
+
+ESC_ACTION_PASS = "pass"
+ESC_ACTION_HOOK = "hook"
+ESC_ACTION_GRAMMAR = "grammar"
+ESC_ACTION_CANCEL = "cancel"
+
+
+def escape_action(policy: str, grammar_idle: bool, session_active: bool) -> str:
+    """What one Esc key-down should do. Pure, so the rule is testable.
+
+    With nothing in flight Esc always belongs to the frontmost app, whatever
+    the policy says — a stale policy must never eat a keystroke.
+    """
+    if grammar_idle and not session_active:
+        return ESC_ACTION_PASS
+    if policy == ESC_PASSES_THROUGH:
+        return ESC_ACTION_PASS
+    if policy == ESC_HOOKED:
+        return ESC_ACTION_HOOK
+    # The grammar is idle but we are processing/inserting: deliver CANCEL
+    # directly so Esc still gets the user out.
+    return ESC_ACTION_CANCEL if grammar_idle else ESC_ACTION_GRAMMAR
+
+
+# --------------------------------------------------------------------------
 # EventTapEngine
 # --------------------------------------------------------------------------
 
@@ -392,6 +439,8 @@ class EventTapEngine:
 
         self._key_is_down = False
         self._session_active = False
+        self._escape_policy = ESC_CANCELS
+        self._escape_hook: Callable[[], None] | None = None
         self._running = False
         self._permission_denied = False
 
@@ -438,8 +487,13 @@ class EventTapEngine:
         return self._running
 
     def stop(self) -> None:
-        """Stop the tap thread and cancel every timer. Safe to call twice."""
-        self._stop_event.set()
+        """Stop the tap thread and cancel every timer. Safe to call twice.
+
+        The tap is destroyed, not just disabled. Every keystroke on the Mac
+        passes through it, so one left enabled with nobody serving it swallows
+        whatever the user types next, in any app.
+        """
+        self._stop_event.set()  # first: from here on `_revive` leaves it off
         self._cancel_grammar_timer()
         with self._lock:
             tap, run_loop = self._tap, self._run_loop
@@ -448,6 +502,7 @@ class EventTapEngine:
 
             if tap is not None:
                 Quartz.CGEventTapEnable(tap, False)
+                Quartz.CFMachPortInvalidate(tap)
             if run_loop is not None:
                 Quartz.CFRunLoopStop(run_loop)
         with self._lock:
@@ -480,10 +535,33 @@ class EventTapEngine:
         with self._lock:
             self._session_active = active
 
+    def set_escape_policy(self, policy: str, hook: Callable[[], None] | None = None) -> None:
+        """Choose what Esc does while a session is in flight (see `escape_action`).
+
+        `hook` is only used with `ESC_HOOKED` and runs ON THE TAP THREAD.
+        """
+        with self._lock:
+            self._escape_policy = policy
+            self._escape_hook = hook if policy == ESC_HOOKED else None
+
+    # The grammar only sees keys. When a dictation starts or ends some other way
+    # it has to be told, or the user's next tap is read against a state that is
+    # no longer true and does nothing.
+
     def reset(self) -> None:
-        """Force the grammar back to idle (the coordinator refused a BEGIN)."""
+        """No dictation is running, whatever the grammar thinks.
+
+        For a refused BEGIN, and for a dictation that ended without the key:
+        a connection error, the menu, the 10-minute cap.
+        """
         with self._lock:
             self._grammar.reset()
+        self._cancel_grammar_timer()
+
+    def assume_recording(self) -> None:
+        """A dictation is running that the key did not start (the menu)."""
+        with self._lock:
+            self._grammar.assume_recording()
         self._cancel_grammar_timer()
 
     # -- capture mode (the settings recorder) -----------------------------
@@ -611,6 +689,7 @@ class EventTapEngine:
             # Autorepeats are echoes, not intent (Jot audit #14).
             return event
 
+        hook: Callable[[], None] | None = None
         with self._lock:
             spec = self._spec
             grammar_idle = self._grammar.is_idle
@@ -620,21 +699,29 @@ class EventTapEngine:
                 effects = self._grammar.handle(GrammarEvent.HOTKEY_DOWN)
                 swallow = True
             elif key_code == KEY_ESCAPE:
-                if grammar_idle and not session_active:
+                action = escape_action(self._escape_policy, grammar_idle, session_active)
+                if action == ESC_ACTION_PASS:
                     return event  # Esc belongs to the app
-                effects = (
-                    self._grammar.handle(GrammarEvent.ESC_DOWN)
-                    if not grammar_idle
-                    # The grammar is idle but we are processing/inserting:
-                    # deliver CANCEL directly so Esc still gets the user out.
-                    else Effects(intents=[Intent.CANCEL])
-                )
+                if action == ESC_ACTION_HOOK:
+                    hook = self._escape_hook
+                    effects = Effects()
+                else:
+                    effects = (
+                        self._grammar.handle(GrammarEvent.ESC_DOWN)
+                        if action == ESC_ACTION_GRAMMAR
+                        else Effects(intents=[Intent.CANCEL])
+                    )
                 swallow = True
             else:
                 if grammar_idle:
                     return event
                 effects = self._grammar.handle(GrammarEvent.OTHER_KEY_DOWN)
                 swallow = False  # typing always passes through
+        if hook is not None:
+            try:
+                hook()
+            except Exception:  # pragma: no cover - a bad hook must not kill the tap
+                log.exception("escape hook failed")
         self._apply(effects)
         return None if swallow else event
 
@@ -743,8 +830,11 @@ class EventTapEngine:
 
         with self._lock:
             tap = self._tap
-        if tap is None:
-            return
+            # The key may have come up while the tap was off. Remembered as
+            # still down, its next press would pass for a repeat and be ignored.
+            self._key_is_down = False
+        if tap is None or self._stop_event.is_set():
+            return  # `stop()` switched it off; macOS reports that here as well
         Quartz.CGEventTapEnable(tap, True)
         log.warning("event tap %s — re-enabled", why)
         if self.on_tap_revived is not None:

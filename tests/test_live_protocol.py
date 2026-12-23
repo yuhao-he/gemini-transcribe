@@ -8,21 +8,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 
 import pytest
 
 from transcribe.live_client import (
     BYTES_PER_SECOND,
     ENDPOINT,
+    TURN_OVER_GRACE,
     Failed,
     Final,
     GoAway,
     LiveError,
+    LiveHandle,
     LiveProtocol,
     LiveSession,
     Partial,
     PCMBuffer,
     SetupComplete,
+    TurnOver,
 )
 
 # --------------------------------------------------------------------------
@@ -41,15 +45,21 @@ def test_setup_frame_shape():
         "setup": {
             "model": "models/gemini-3.5-transcribe-live",
             "generationConfig": {"responseModalities": ["TEXT"]},
-            "inputAudioTranscription": {"mode": "SMART"},
+            "inputAudioTranscription": {"mode": "VERBATIM"},
             "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
         }
     }
 
 
+def test_setup_frame_asks_for_verbatim_transcription():
+    # The transcript is what was said, fillers and all; SMART would rewrite it.
+    mode = LiveProtocol.setup_frame()["setup"]["inputAudioTranscription"]["mode"]
+    assert mode == "VERBATIM"
+
+
 def test_setup_frame_never_carries_language_codes():
-    # Sending languageCodes next to mode:SMART silently downgrades the output
-    # to VERBATIM with no error of any kind. Guard it in a test, forever.
+    # Sending languageCodes changes the transcription mode silently, with no
+    # error of any kind. Guard it in a test, forever.
     encoded = LiveProtocol.encode(LiveProtocol.setup_frame())
     assert "languageCodes" not in encoded
     assert "language_codes" not in encoded
@@ -340,6 +350,120 @@ def test_finish_without_a_final_raises():
 
     with pytest.raises(LiveError, match="no final transcript"):
         asyncio.run(scenario())
+
+
+#: What the server really sends to close a turn: note the empty `serverContent`.
+TURN_OVER = {"serverContent": {}, "voiceActivity": {"type": "ACTIVITY_END"}}
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        TURN_OVER,
+        {"voiceActivity": {"type": "ACTIVITY_END"}},
+        {"voice_activity": {"type": "ACTIVITY_END"}},
+    ],
+)
+def test_decode_turn_over(frame):
+    assert isinstance(LiveProtocol.decode(json.dumps(frame)), TurnOver)
+
+
+def test_decode_ignores_the_other_voice_activity_frames():
+    assert LiveProtocol.decode(json.dumps({"voiceActivity": {"type": "ACTIVITY_START"}})) is None
+
+
+def test_text_in_the_closing_frame_is_never_overlooked():
+    frame = {"serverContent": {"inputTranscription": {"text": "last words"}}, **{
+        "voiceActivity": {"type": "ACTIVITY_END"}
+    }}
+    assert LiveProtocol.decode(json.dumps(frame)) == Final("last words")
+
+
+class AnsweringTransport(FakeTransport):
+    """Replies to our activityEnd with the given frames, `delay` apart."""
+
+    def __init__(self, *frames: dict, delay: float = 0.0) -> None:
+        super().__init__()
+        self._frames = frames
+        self._delay = delay
+
+    async def send(self, payload: str) -> None:
+        await super().send(payload)
+        if "activityEnd" in json.loads(payload).get("realtimeInput", {}):
+            asyncio.get_running_loop().create_task(self._answer())
+
+    async def _answer(self) -> None:
+        for frame in self._frames:
+            self.push(frame)
+            await asyncio.sleep(self._delay)
+
+
+def _finish(transport: FakeTransport, *before: dict, **session_kwargs) -> tuple[str, float]:
+    """Run a whole session; `(text, seconds finish() took)`."""
+
+    async def scenario():
+        session = _session(transport, **session_kwargs)
+        await session.start()
+        for frame in before:
+            transport.push(frame)
+        await asyncio.sleep(0.02)
+        began = time.monotonic()
+        text = await session.finish(deadline=3.0)
+        return text, time.monotonic() - began
+
+    return asyncio.run(scenario())
+
+
+def test_when_nobody_spoke_finish_does_not_wait_out_the_deadline():
+    transport = AnsweringTransport(TURN_OVER)
+    text, took = _finish(transport)
+    assert text == ""
+    assert took < TURN_OVER_GRACE + 1.0
+    assert transport.closed is True
+
+
+def test_text_just_behind_the_turn_over_frame_still_counts():
+    final = {"serverContent": {"inputTranscription": {"text": "No."}}}
+    text, _ = _finish(AnsweringTransport(TURN_OVER, final, delay=0.1))
+    assert text == "No."
+
+
+def test_once_words_were_heard_only_the_transcript_ends_the_wait():
+    """Never "nothing was said" to someone who has seen their words appear."""
+    heard = {"serverContent": {"interimInputTranscription": {"text": "a long"}}}
+    final = {"serverContent": {"inputTranscription": {"text": "A long story."}}}
+    text, took = _finish(AnsweringTransport(TURN_OVER, final, delay=TURN_OVER_GRACE + 0.4), heard)
+    assert text == "A long story."
+    assert took > TURN_OVER_GRACE
+
+
+def test_a_turn_over_we_did_not_ask_for_means_nothing():
+    final = {"serverContent": {"inputTranscription": {"text": "Still talking."}}}
+    late = AnsweringTransport({}, final, delay=TURN_OVER_GRACE + 0.4)
+    text, _ = _finish(late, TURN_OVER)  # arrives before we end the turn
+    assert text == "Still talking."
+
+
+def test_silence_with_dropped_audio_is_still_a_failure():
+    async def scenario():
+        transport = AnsweringTransport(TURN_OVER)
+        session = _session(transport, buffer_seconds=0.05)
+        await session.start()
+        session.buffer.append(b"\x00" * BYTES_PER_SECOND)
+        session.buffer.append(b"\x00" * BYTES_PER_SECOND)
+        await session.finish(deadline=1.0)
+
+    with pytest.raises(LiveError, match="truncated"):
+        asyncio.run(scenario())
+
+
+def test_finish_always_answers_even_if_the_connection_thread_is_gone():
+    """Later dictations queue up behind this one, so silence would block them."""
+    loop = asyncio.new_event_loop()
+    loop.close()
+    answers = []
+    LiveHandle(_session(FakeTransport()), loop).finish(lambda *answer: answers.append(answer))
+    assert answers == [(None, "the connection is gone")]
 
 
 def test_go_away_is_a_failure():

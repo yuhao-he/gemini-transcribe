@@ -1,4 +1,5 @@
-"""The pill overlay — a non-activating panel that follows the mouse.
+"""The pill overlay — a non-activating panel that follows the mouse, until
+it is clicked or dragged.
 
 Ported from the Jot reference app's HUD:
   reference/jot/App/Sources/HUD/PillHUDController.swift
@@ -9,6 +10,20 @@ Ported from the Jot reference app's HUD:
 Contract: PLAN.md §7. Jot parks its pill at the bottom of the screen holding
 the focused window; this app's pill instead tracks the pointer (spec §7
 "Follows the mouse"), so the positioning code is ours and the visuals are Jot's.
+
+While it is listening the pill is also a control. Clicking it *pins* it to
+the screen and opens a tray of chips below it: the two capture options
+(Screenshot, Record), and one removable chip per capture already taken. The
+arithmetic that keeps all of that on screen is in `pill_layout.py`.
+
+The capsule can also be dragged: a press that moves more than a few points
+pins the pill and carries it with the pointer, and its release is not a click.
+
+A pill that tracks the pointer 1:1 can never be clicked, so it *rests* once
+the pointer has been still for a moment and only follows again when the
+pointer leaves its neighbourhood. And because it sits beside the pointer, the
+panel ignores mouse events except while the pointer is actually over
+something clickable — a click anywhere else always reaches the app beneath.
 
 Everything here is main-thread only.
 """
@@ -68,6 +83,8 @@ from Quartz import (
     kCGScreenSaverWindowLevel,
 )
 
+from . import pill_layout
+from .pill_layout import Metrics, contains, inflate
 from .design import (
     ERROR_TINT_ALPHA,
     SHADOW_OFFSET_Y,
@@ -78,6 +95,7 @@ from .design import (
     Motion,
     Radius,
     Spacing,
+    StateLayer,
     cg,
     reduce_motion,
 )
@@ -90,27 +108,15 @@ __all__ = ["OverlayController"]
 # --------------------------------------------------------------------------
 
 class Pill:
-    PANEL_WIDTH = 600.0
-    PANEL_HEIGHT = 96.0
-    HEIGHT = 48.0
+    HEIGHT = Metrics.HEIGHT
     RADIUS = Radius.full(HEIGHT)
-    PADDING_H = Spacing.M          # 16
-    CONTENT_SPACING = Spacing.S    # 12
-    #: Slack inside the fixed panel so the capsule's shadow is not clipped.
-    PANEL_MARGIN = 20.0
-    #: Capsule origin.y inside the panel — vertically centred.
-    CAPSULE_Y = (PANEL_HEIGHT - HEIGHT) / 2.0
+    PADDING_H = Metrics.PADDING_H
+    CONTENT_SPACING = Metrics.CONTENT_SPACING
 
-    WIDTH_LISTENING = 200.0
-    WIDTH_WITH_TEXT = 520.0
-    #: Jot's processing pill with no transcript to keep on screen.
-    WIDTH_PROCESSING_BARE = 132.0
-    WIDTH_MAX = PANEL_WIDTH - 2 * PANEL_MARGIN   # 560, the spec's hug cap
-    WIDTH_SUCCESS = HEIGHT                        # 48×48 circle
-
-    #: Anchor: below-right of the pointer.
-    ANCHOR_DX = 18.0
-    ANCHOR_DY = 18.0
+    WIDTH_WITH_TEXT = Metrics.WIDTH_WITH_TEXT
+    WIDTH_PROCESSING_BARE = Metrics.WIDTH_PROCESSING_BARE
+    WIDTH_MAX = Metrics.WIDTH_MAX
+    WIDTH_SUCCESS = Metrics.WIDTH_SUCCESS
 
     FOLLOW_HZ = 60.0
     WAVEFORM_HZ_LISTENING = 24.0
@@ -122,21 +128,29 @@ class Pill:
 
     RECALL_HINT = "tap to paste · esc"
     RECALL_SYMBOL = "arrow.uturn.backward"
-    RECALL_SYMBOL_SIZE = 11.0
+    RECALL_SYMBOL_SIZE = 10.0
     ERROR_SYMBOL = "exclamationmark.circle.fill"
-    ERROR_SYMBOL_SIZE = 13.0
+    ERROR_SYMBOL_SIZE = 11.0
 
-    CHECK_BOX = 20.0
-    CHECK_LINE_WIDTH = 2.5
+    #: The trailing glyph that says "this pill can be clicked".
+    ATTACH_SYMBOL = "plus.viewfinder"
+    ATTACH_SYMBOL_SIZE = 11.0
+    STOP_SYMBOL = "stop.circle.fill"
+    STOP_SYMBOL_SIZE = 13.0
+    ACCESSORY_LABEL_GAP = 3.0
+
+    CHECK_BOX = 13.0
+    CHECK_LINE_WIDTH = 2.0
 
 
 class Waveform:
     BARS = 5
-    BAR_WIDTH = 6.0
-    GAP = 4.0
-    MIN_HEIGHT = 6.0
-    MAX_HEIGHT = 38.0
-    CORNER = BAR_WIDTH / 2.0                       # 3
+    BAR_WIDTH = 3.0
+    GAP = 2.5
+    MIN_HEIGHT = 3.0
+    MAX_HEIGHT = 18.0
+    STILL_RANGE = 7.0                              # Reduce Motion bar spread
+    CORNER = BAR_WIDTH / 2.0
     WEIGHTS = (0.6, 0.88, 1.0, 0.8, 0.55)
     PHASES = (0.0, 0.9, 1.7, 2.6, 3.4)
     ATTACK = 0.38
@@ -145,12 +159,31 @@ class Waveform:
     SHIMMER_STEP_HZ = 0.55
     SHIMMER_DEPTH = 0.35
     IDLE_HZ = 0.8
-    IDLE_AMPLITUDE = 2.0
+    IDLE_AMPLITUDE = 1.0
     PROCESSING_PERIOD = 1.4
-    PROCESSING_CENTER = 16.0
-    PROCESSING_AMPLITUDE = 6.0
+    PROCESSING_CENTER = 8.0
+    PROCESSING_AMPLITUDE = 3.0
     SWEEP_PERIOD = 1.2
-    TOTAL_WIDTH = BAR_WIDTH * BARS + GAP * (BARS - 1)   # 46
+    TOTAL_WIDTH = BAR_WIDTH * BARS + GAP * (BARS - 1)   # 25
+
+
+class Chips:
+    """The tray under a pinned pill."""
+
+    HEIGHT = Metrics.CHIP_HEIGHT
+    RADIUS = HEIGHT / 2.0
+    SYMBOL_SIZE = 10.0
+    CLOSE_SYMBOL = "xmark.circle.fill"
+    CLOSE_SYMBOL_SIZE = 11.0
+    SHADOW_OPACITY = 0.16
+    SHADOW_RADIUS = 6.0
+
+    #: (kind, SF Symbol, title) — the two things a click can start.
+    OPTIONS = (
+        ("screenshot", "camera.viewfinder", "Screenshot"),
+        ("video", "record.circle", "Record"),
+    )
+    ATTACHMENT_SYMBOL = {"screenshot": "photo", "video": "video.fill"}
 
 
 # --------------------------------------------------------------------------
@@ -319,7 +352,7 @@ class _WaveformView(NSView):
         sweep = (now % Waveform.SWEEP_PERIOD) / Waveform.SWEEP_PERIOD
         for index in range(Waveform.BARS):
             if still:
-                height = Waveform.MIN_HEIGHT + Waveform.WEIGHTS[index] * 14.0
+                height = Waveform.MIN_HEIGHT + Waveform.WEIGHTS[index] * Waveform.STILL_RANGE
             else:
                 height = self._bar_height(index, now)
             x = index * (Waveform.BAR_WIDTH + Waveform.GAP)
@@ -358,6 +391,148 @@ SUCCESS = "success"
 NOTICE = "notice"
 ERROR = "error"
 
+#: Hit-test targets (`OverlayController.target_at`).
+TARGET_CAPSULE = "capsule"
+TARGET_OPTION = "option"
+TARGET_CLOSE = "close"
+TARGET_CHIP = "chip"
+
+
+class _PillRootView(NSView):
+    """The panel's content view: forwards a click to the controller.
+
+    Hit-testing is the controller's (it already knows every rect in screen
+    coordinates), so this view only has to accept the click — including the
+    very first one, since this app is never the active application.
+    """
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    @objc.python_method
+    def _forward(self, event, method):
+        controller = getattr(self, "_controller", None)
+        window = self.window()
+        if controller is None or window is None:
+            return
+        # Read the origin per event: a drag moves the window under the pointer.
+        origin = window.frame().origin
+        point = event.locationInWindow()
+        getattr(controller, method)(origin.x + point.x, origin.y + point.y)
+
+    def mouseDown_(self, event):
+        self._forward(event, "press")
+
+    def mouseDragged_(self, event):
+        self._forward(event, "drag_to")
+
+    def mouseUp_(self, event):
+        self._forward(event, "release")
+
+
+class _Chip:
+    """One chip in the tray: a capture option, or a capture already taken."""
+
+    def __init__(self, role, key, symbol, text, closable, tint=None):
+        self.role = role            # TARGET_OPTION or TARGET_CHIP
+        self.key = key              # the option kind, or the attachment id
+        self.closable = closable
+        self.screen_rect = None     # set by the controller on every reflow
+        self.close_rect = None
+
+        height = Chips.HEIGHT
+        tint = tint or Colors.on_surface_variant
+        image = _symbol_image(symbol, Chips.SYMBOL_SIZE, tint)
+        icon_width = image.size().width if image is not None else 0.0
+
+        label = _label(Fonts.label_small, Colors.on_surface, NSTextAlignmentLeft, NSLineBreakByTruncatingTail)
+        label.setStringValue_(text)
+        label.setHidden_(False)
+        text_width = _text_width(label)
+
+        x = Metrics.CHIP_PADDING_H
+        icon_x = x
+        if icon_width:
+            x += icon_width + Metrics.CHIP_ICON_GAP
+        label_x = x
+        x += text_width
+        close_x = None
+        if closable:
+            x += Metrics.CHIP_CLOSE_GAP
+            close_x = x
+            x += Metrics.CHIP_CLOSE_SIZE + Metrics.CHIP_CLOSE_TRAILING
+        else:
+            x += Metrics.CHIP_PADDING_H
+        self.width = math.ceil(x)
+        self._close_x = close_x
+
+        view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, self.width, height))
+        view.setWantsLayer_(True)
+        layer = view.layer()
+        layer.setMasksToBounds_(False)
+        layer.setShadowColor_(cg(NSColor.blackColor()))
+        layer.setShadowOpacity_(Chips.SHADOW_OPACITY)
+        layer.setShadowRadius_(Chips.SHADOW_RADIUS)
+        layer.setShadowOffset_(NSMakeSize(0, SHADOW_OFFSET_Y))
+        layer.setShadowPath_(_capsule_path(self.width, height, Chips.RADIUS))
+        self.view = view
+
+        effect = NSVisualEffectView.alloc().initWithFrame_(view.bounds())
+        effect.setMaterial_(NSVisualEffectMaterialHUDWindow)
+        effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+        effect.setState_(NSVisualEffectStateActive)
+        effect.setMaskImage_(_capsule_mask_image(Chips.RADIUS))
+        view.addSubview_(effect)
+
+        self.hover = _state_layer(view.bounds(), Chips.RADIUS)
+        view.addSubview_(self.hover)
+
+        if image is not None:
+            icon = NSImageView.alloc().initWithFrame_(
+                NSMakeRect(icon_x, (height - image.size().height) / 2.0, icon_width, image.size().height)
+            )
+            icon.setImageScaling_(3)  # NSImageScaleNone
+            icon.setImage_(image)
+            icon.setContentTintColor_(tint)
+            view.addSubview_(icon)
+
+        label.setFrame_(_centered(label_x, text_width, label, height))
+        view.addSubview_(label)
+
+        if closable:
+            close_image = _symbol_image(Chips.CLOSE_SYMBOL, Chips.CLOSE_SYMBOL_SIZE, Colors.on_surface_variant)
+            size = Metrics.CHIP_CLOSE_SIZE
+            close = NSImageView.alloc().initWithFrame_(
+                NSMakeRect(close_x, (height - size) / 2.0, size, size)
+            )
+            close.setImageScaling_(3)
+            if close_image is not None:
+                close.setImage_(close_image)
+                close.setContentTintColor_(Colors.on_surface_variant)
+            view.addSubview_(close)
+            self.close = close
+        else:
+            self.close = None
+
+    def place(self, screen_x, screen_y, panel_x, panel_y):
+        """Move to a screen position (the panel origin converts to local)."""
+        self.view.setFrameOrigin_(NSMakePoint(screen_x - panel_x, screen_y - panel_y))
+        self.screen_rect = (screen_x, screen_y, self.width, Chips.HEIGHT)
+        if self.closable:
+            size = Metrics.CHIP_CLOSE_SIZE
+            # A slightly generous target: the glyph is 12 pt, the button 16.
+            self.close_rect = inflate(
+                (screen_x + self._close_x, screen_y + (Chips.HEIGHT - size) / 2.0, size, size), 2.0
+            )
+
+    def set_hover(self, target):
+        """``target`` is None, TARGET_CLOSE, or the chip's own role."""
+        self.hover.setHidden_(target is None or target == TARGET_CLOSE or self.role == TARGET_CHIP)
+        if self.close is not None:
+            self.close.setContentTintColor_(
+                Colors.on_surface if target == TARGET_CLOSE else Colors.on_surface_variant
+            )
+
 
 class OverlayController:
     """Owns the pill panel. Public API per PLAN.md §7; main thread only."""
@@ -368,8 +543,8 @@ class OverlayController:
         self._message = ""
         self._elapsed = 0.0
         self._level = 0.0
-        self._width = Pill.WIDTH_LISTENING
-        self._target_width = Pill.WIDTH_LISTENING
+        self._width = 0.0
+        self._target_width = 0.0
         self._width_velocity = 0.0
         self._flipped = False
         self._generation = 0
@@ -380,19 +555,51 @@ class OverlayController:
         self._visible = False
         self._last_layout = None
 
+        # Interaction (see the module docstring).
+        self._callbacks = {
+            "on_capture_option": None,
+            "on_stop_recording": None,
+            "on_remove_attachment": None,
+        }
+        self._pinned = False
+        self._pin_x = 0.0
+        self._pin_y = 0.0
+        self._options_open = False
+        self._capturing = False
+        self._recording = False
+        self._recording_elapsed = 0.0
+        self._attachments = []      # [(id, kind, label)]
+        self._chips = []
+        self._tray = pill_layout.flow([])
+        self._hover = None
+        self._hint = ""
+        self._hint_timer = None
+        self._resting = False
+        self._last_mouse = (0.0, 0.0)
+        self._last_move = 0.0
+        self._follow_point = (0.0, 0.0)
+        self._placement = None
+        self._frame = None
+        self._ignoring_mouse = True
+        self._press = None
+        self._dragging = False
+
         self._build_panel()
+        self._width = self._target_width = self._width_for_state()
 
     # -- construction ------------------------------------------------------
 
     def _build_panel(self):
         self._panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, Pill.PANEL_WIDTH, Pill.PANEL_HEIGHT),
+            NSMakeRect(0, 0, Pill.WIDTH_MAX + 2 * Metrics.PANEL_MARGIN, Pill.HEIGHT + 2 * Metrics.PANEL_MARGIN),
             NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
             NSBackingStoreBuffered,
             False,
         )
-        self._panel.setLevel_(kCGScreenSaverWindowLevel)
+        # Order matters: `setFloatingPanel_(True)` resets the level to
+        # NSFloatingWindowLevel (3), so the real level has to be set after it.
         self._panel.setFloatingPanel_(True)
+        self._panel.setLevel_(kCGScreenSaverWindowLevel)
         self._panel.setCollectionBehavior_(
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -403,11 +610,12 @@ class OverlayController:
         self._panel.setHasShadow_(False)          # the capsule draws its own
         self._panel.setHidesOnDeactivate_(False)
         self._panel.setBecomesKeyOnlyIfNeeded_(True)
-        self._panel.setIgnoresMouseEvents_(True)  # never eat a click
+        # Click-through by default; `_update_hover` lifts this only while the
+        # pointer is over something clickable.
+        self._panel.setIgnoresMouseEvents_(True)
 
-        root = NSView.alloc().initWithFrame_(
-            NSMakeRect(0, 0, Pill.PANEL_WIDTH, Pill.PANEL_HEIGHT)
-        )
+        root = _PillRootView.alloc().initWithFrame_(self._panel.contentView().bounds())
+        root._controller = self
         root.setWantsLayer_(True)
         self._panel.setContentView_(root)
         self._root = root
@@ -415,7 +623,7 @@ class OverlayController:
         # The capsule: a layer-backed container carrying the shadow, with the
         # blurred material as its first subview.
         capsule = NSView.alloc().initWithFrame_(
-            NSMakeRect(Pill.PANEL_MARGIN, Pill.CAPSULE_Y, self._width, Pill.HEIGHT)
+            NSMakeRect(Metrics.PANEL_MARGIN, Metrics.PANEL_MARGIN, Pill.WIDTH_PROCESSING_BARE, Pill.HEIGHT)
         )
         capsule.setWantsLayer_(True)
         layer = capsule.layer()
@@ -443,6 +651,11 @@ class OverlayController:
         capsule.addSubview_(tint)
         self._tint = tint
 
+        # Hover state layer: the only sign, besides the glyph, that the pill
+        # is a button.
+        self._hover_view = _state_layer(capsule.bounds(), Pill.RADIUS)
+        capsule.addSubview_(self._hover_view)
+
         self._waveform = _WaveformView.alloc().initWithFrame_(
             NSMakeRect(0, 0, Waveform.TOTAL_WIDTH, Waveform.MAX_HEIGHT)
         )
@@ -463,13 +676,29 @@ class OverlayController:
         self._hint_label = _label(
             Fonts.label_small, Colors.on_surface_variant, NSTextAlignmentRight, NSLineBreakByTruncatingTail
         )
-        for field in (self._timer_label, self._partial_label, self._text_label, self._hint_label):
+        self._recording_label = _label(
+            Fonts.numeric, Colors.g_red, NSTextAlignmentLeft, NSLineBreakByTruncatingTail
+        )
+        for field in (
+            self._timer_label,
+            self._partial_label,
+            self._text_label,
+            self._hint_label,
+            self._recording_label,
+        ):
             capsule.addSubview_(field)
 
         self._icon = NSImageView.alloc().initWithFrame_(NSZeroRect)
         self._icon.setImageScaling_(3)  # NSImageScaleNone
         self._icon.setHidden_(True)
         capsule.addSubview_(self._icon)
+
+        # Trailing accessory while listening: "attach", or "stop" + a timer
+        # while a recording is rolling.
+        self._accessory = NSImageView.alloc().initWithFrame_(NSZeroRect)
+        self._accessory.setImageScaling_(3)
+        self._accessory.setHidden_(True)
+        capsule.addSubview_(self._accessory)
 
         # The checkmark is a CAShapeLayer (strokeEnd is only animatable there)
         # hosted *as* a view's layer, so it lives in the view tree like every
@@ -490,22 +719,22 @@ class OverlayController:
 
         self._sweep_layer = None
 
-    # -- public API --------------------------------------------------------
+    # -- public API: states ------------------------------------------------
 
     def show_listening(self):
         self._partial = ""
         self._elapsed = 0.0
         self._message = ""
+        self._reset_interaction()
         self._enter(LISTENING, animate_width=(self._state in (LISTENING, PROCESSING)))
 
     def update_partial(self, text: str):
         if self._state not in (LISTENING, PROCESSING):
             return
         self._partial = text or ""
-        self._partial_label.setStringValue_(self._partial)
-        self._partial_label.setHidden_(not self._partial)
+        self._sync_partial_label()
         self._retarget_width(self._width_for_state(), animate=True)
-        self._layout(force=True)
+        self._reflow(force=True)
 
     def update_level(self, level: float):
         self._level = max(0.0, min(1.0, float(level)))
@@ -514,10 +743,50 @@ class OverlayController:
     def update_elapsed(self, seconds: float):
         self._elapsed = max(0.0, float(seconds))
         if self._state in (LISTENING, PROCESSING):
+            was_hidden = self._timer_label.isHidden()
             self._refresh_timer_label()
-            self._layout()
+            if was_hidden != self._timer_label.isHidden():
+                self._retarget_width(self._width_for_state(), animate=True)
+            self._reflow(force=True)
+
+    def show_hint(self, text: str, seconds: float = 4.0):
+        """Say something in the transcript's place without leaving `listening`.
+
+        For capture problems: the dictation is still running, so the message
+        must not replace the pill's state the way `show_notice` would.
+        """
+        if self._state != LISTENING:
+            return
+        self._hint_timer = _invalidate(self._hint_timer)
+        self._hint = text or ""
+        self._hint_timer = _schedule(max(0.1, seconds), self._clear_hint, False)
+        self._sync_partial_label()
+        self._retarget_width(self._width_for_state(), animate=True)
+        self._reflow(force=True)
+
+    def _clear_hint(self):
+        self._hint_timer = _invalidate(self._hint_timer)
+        if not self._hint:
+            return
+        self._hint = ""
+        if self._state in (LISTENING, PROCESSING):
+            self._sync_partial_label()
+            self._retarget_width(self._width_for_state(), animate=True)
+            self._reflow(force=True)
+
+    def _sync_partial_label(self):
+        text = self._hint or self._partial
+        self._partial_label.setStringValue_(text)
+        self._partial_label.setHidden_(not text)
+        self._partial_label.setTextColor_(
+            Colors.on_surface if self._hint else Colors.on_surface_variant
+        )
 
     def show_processing(self):
+        self._hint = ""
+        self._options_open = False
+        self._recording = False
+        self._capturing = False
         self._enter(PROCESSING, animate_width=True)
 
     def show_final(self, text: str):
@@ -525,10 +794,10 @@ class OverlayController:
         if self._state not in (LISTENING, PROCESSING):
             return
         self._partial = text or ""
-        self._partial_label.setStringValue_(self._partial)
-        self._partial_label.setHidden_(not self._partial)
+        self._hint = ""
+        self._sync_partial_label()
         self._retarget_width(self._width_for_state(), animate=True)
-        self._layout(force=True)
+        self._reflow(force=True)
         self._run_sweep(self._partial_label)
 
     def show_recall(self, text: str):
@@ -555,11 +824,15 @@ class OverlayController:
         self._auto_timer = _invalidate(self._auto_timer)
         if not self._visible:
             self._state = HIDDEN
+            self._reset_interaction()
             return
         self._state = HIDDEN
         self._generation += 1
         generation = self._generation
         self._hide_timer = _invalidate(self._hide_timer)
+        # The tray goes at once; only the capsule gets the exit animation.
+        self._rebuild_tray()
+        self._update_hover(None)
         if not animated:
             self._finish_hide(generation)
             return
@@ -581,7 +854,264 @@ class OverlayController:
         layer.addAnimation_forKey_(fade, "dismiss-fade")
         self._hide_timer = _schedule(duration, lambda: self._finish_hide(generation), False)
 
+    # -- public API: interaction -------------------------------------------
+
+    def set_callbacks(self, **callbacks):
+        """`on_capture_option(kind)`, `on_stop_recording()`, `on_remove_attachment(id)`."""
+        for name, callback in callbacks.items():
+            if name in self._callbacks:
+                self._callbacks[name] = callback
+
+    def add_attachment(self, attachment_id, kind: str, label: str):
+        """Show a chip for a finished capture."""
+        self._attachments.append((attachment_id, kind, label))
+        self._pin()
+        self._rebuild_tray()
+
+    def remove_attachment(self, attachment_id):
+        self._attachments = [entry for entry in self._attachments if entry[0] != attachment_id]
+        self._rebuild_tray()
+
+    def set_options_open(self, is_open: bool):
+        """Show or hide the Screenshot / Record chips."""
+        is_open = bool(is_open) and self._state == LISTENING and not self._recording
+        if is_open:
+            self._pin()
+        if is_open == self._options_open:
+            return
+        self._options_open = is_open
+        self._rebuild_tray()
+
+    def set_capturing(self, capturing: bool):
+        """An area is being selected: the pill stands back until it is done."""
+        self._capturing = bool(capturing)
+        if self._capturing:
+            self._options_open = False
+        self._rebuild_tray()
+        self._update_hover(NSEvent.mouseLocation() if self._visible else None)
+
+    def set_recording(self, recording: bool):
+        """Swap the trailing glyph for a stop button and a red timer."""
+        recording = bool(recording)
+        if recording == self._recording:
+            return
+        self._recording = recording
+        self._recording_elapsed = 0.0
+        if recording:
+            self._options_open = False
+            self._pin()
+        if self._state == LISTENING:
+            self._configure_content()
+            self._retarget_width(self._width_for_state(), animate=True)
+            self._rebuild_tray()
+
+    def update_recording_elapsed(self, seconds: float):
+        self._recording_elapsed = max(0.0, float(seconds))
+        if self._state == LISTENING and self._recording:
+            self._recording_label.setStringValue_(pill_layout.format_clock(self._recording_elapsed))
+            self._retarget_width(self._width_for_state(), animate=True)
+            self._reflow(force=True)
+
+    def dock_outside(self, region):
+        """Move the pinned pill beside ``region`` so it is not in the picture.
+
+        Returns True when a spot outside the region was found.
+        """
+        if not self._visible:
+            return False
+        self._pin()
+        centre = NSMakePoint(region[0] + region[2] / 2.0, region[1] + region[3] / 2.0)
+        screen = _screen_for_point(centre)
+        if screen is None:
+            return False
+        spot = pill_layout.dock_outside(
+            tuple(region), max(self._target_width, self._width), _rect_tuple(screen.visibleFrame())
+        )
+        if spot is None:
+            return False
+        self._pin_x, self._pin_y = spot
+        self._flipped = False
+        self._reflow(force=True)
+        return True
+
+    # A press only becomes a click on release, and only if it stayed put:
+    # pressing on the capsule and moving the pointer drags the pill instead.
+
+    def press(self, x: float, y: float):
+        """Mouse-down at a screen point. Nothing happens until release."""
+        self._press = None
+        if not self._interactive():
+            return None
+        target = self.target_at(x, y)
+        if target is None:
+            return None
+        anchor = None
+        if target[0] == TARGET_CAPSULE:
+            self._pin()
+            anchor = (self._pin_x, self._pin_y)
+        self._press = {"start": (x, y), "target": target, "anchor": anchor, "dragging": False}
+        self._set_ignoring_mouse(False)
+        return target
+
+    def drag_to(self, x: float, y: float):
+        """Mouse-dragged. Moves the pill once the press has travelled far enough."""
+        press = self._press
+        if press is None or press["anchor"] is None or not self._visible:
+            return False
+        start = press["start"]
+        if not press["dragging"]:
+            if not pill_layout.is_drag(start, (x, y)):
+                return False
+            press["dragging"] = True
+            self._dragging = True
+        ax, ay = press["anchor"]
+        self._pin_x = ax + (x - start[0])
+        self._pin_y = ay + (y - start[1])
+        self._reflow(force=True)
+        return True
+
+    def release(self, x: float, y: float):
+        """Mouse-up. A press that never became a drag is a click."""
+        press, self._press = self._press, None
+        if press is None:
+            return None
+        if press["dragging"]:
+            self._dragging = False
+            # Land wherever the clamped layout actually put it, so the next
+            # drag starts from what the user sees.
+            self._pin_from_placement()
+            self._update_hover(NSEvent.mouseLocation())
+            return None
+        return self.click(*press["start"])
+
+    @property
+    def is_dragging(self):
+        return self._dragging
+
+    def click(self, x: float, y: float):
+        """A click (press and release without moving) at a screen point."""
+        if not self._interactive():
+            return None
+        target = self.target_at(x, y)
+        if target is None:
+            return None
+        kind, key = target
+        if kind == TARGET_CAPSULE:
+            self._pin()
+            if self._recording:
+                self._invoke("on_stop_recording")
+            else:
+                self.set_options_open(not self._options_open)
+        elif kind == TARGET_OPTION:
+            self.set_options_open(False)
+            self._invoke("on_capture_option", key)
+        elif kind == TARGET_CLOSE:
+            self._invoke("on_remove_attachment", key)
+        return target
+
+    # -- introspection (the coordinator, the capture filter, the tests) -----
+
+    @property
+    def state(self):
+        return self._state
+
+    @property
+    def is_visible(self):
+        return self._visible
+
+    @property
+    def is_pinned(self):
+        return self._pinned
+
+    @property
+    def options_open(self):
+        return self._options_open
+
+    @property
+    def is_recording(self):
+        return self._recording
+
+    @property
+    def panel(self):
+        return self._panel
+
+    def window_numbers(self):
+        """Windows a capture should leave out of the picture."""
+        return [int(self._panel.windowNumber())]
+
+    def capsule_rect(self):
+        """The capsule in screen coordinates (as last laid out)."""
+        return self._placement.capsule if self._placement is not None else None
+
+    def chip_rects(self):
+        """``[(role, key, rect, close_rect)]`` in screen coordinates."""
+        return [(chip.role, chip.key, chip.screen_rect, chip.close_rect) for chip in self._chips]
+
+    def content_rects(self):
+        """Every rectangle that draws something: the capsule, then the chips."""
+        rects = []
+        if self._placement is not None:
+            rects.append(self._placement.capsule)
+        rects.extend(chip.screen_rect for chip in self._chips if chip.screen_rect is not None)
+        return rects
+
+    def target_at(self, x: float, y: float):
+        """What a click at this screen point would hit: ``(kind, key)`` or None."""
+        for chip in self._chips:
+            if chip.screen_rect is None:
+                continue
+            if chip.close_rect is not None and contains(chip.close_rect, x, y):
+                return (TARGET_CLOSE, chip.key)
+            if contains(chip.screen_rect, x, y):
+                return (chip.role, chip.key)
+        if self._placement is not None and contains(self._placement.capsule, x, y):
+            return (TARGET_CAPSULE, None)
+        return None
+
     # -- state plumbing ----------------------------------------------------
+
+    def _invoke(self, name, *args):
+        callback = self._callbacks.get(name)
+        if callback is not None:
+            callback(*args)
+
+    def _interactive(self):
+        return self._visible and self._state == LISTENING and not self._capturing
+
+    def _reset_interaction(self):
+        """A new dictation, or the pill has gone: forget the last one's chrome."""
+        self._pinned = False
+        self._options_open = False
+        self._capturing = False
+        self._recording = False
+        self._recording_elapsed = 0.0
+        self._attachments = []
+        self._resting = False
+        self._hover = None
+        self._press = None
+        self._dragging = False
+        self._hint = ""
+        self._hint_timer = _invalidate(self._hint_timer)
+        point = NSEvent.mouseLocation()
+        self._follow_point = (point.x, point.y)
+        self._last_mouse = (point.x, point.y)
+        self._last_move = CFAbsoluteTimeGetCurrent()
+
+    def _pin(self):
+        """Stop following: fix the capsule where it is now."""
+        if self._pinned:
+            return
+        if self._placement is None:
+            self._reflow(force=True)
+        self._pinned = True
+        self._pin_from_placement()
+
+    def _pin_from_placement(self):
+        if self._placement is None:
+            return
+        x, y, width, _ = self._placement.capsule
+        self._pin_x = x + width if self._flipped else x
+        self._pin_y = y
 
     def _finish_hide(self, generation):
         self._hide_timer = _invalidate(self._hide_timer)
@@ -594,6 +1124,9 @@ class OverlayController:
         self._capsule.layer().removeAllAnimations()
         self._capsule.layer().setOpacity_(1.0)
         self._clear_sweep()
+        self._reset_interaction()
+        self._rebuild_tray()
+        self._set_ignoring_mouse(True)
 
     def _enter(self, state, animate_width):
         self._auto_timer = _invalidate(self._auto_timer)
@@ -612,18 +1145,23 @@ class OverlayController:
         self._configure_content()
         target = self._width_for_state()
         self._retarget_width(target, animate=animate_width and was_visible)
-        self._layout(force=True)
+        self._build_chips()
+        self._reflow(force=True)
         self._sync_waveform_timer()
         if not was_visible:
             self._show_panel()
         elif interrupted_dismiss:
             self._appear()  # it had already shrunk away; bring it back in
+        self._update_hover(NSEvent.mouseLocation())
 
     def _show_panel(self):
         self._visible = True
+        if not self._pinned:
+            point = NSEvent.mouseLocation()
+            self._follow_point = (point.x, point.y)
         self._capsule.layer().removeAllAnimations()
         self._capsule.layer().setOpacity_(1.0)
-        self._follow()
+        self._reflow(force=True)
         self._panel.orderFrontRegardless()
         self._start_follow_timer()
         self._appear()
@@ -656,9 +1194,13 @@ class OverlayController:
         self._timer_label.setFont_(Fonts.numeric)
         self._timer_label.setTextColor_(Colors.on_surface_variant)
         self._partial_label.setFont_(Fonts.label_small)
-        self._partial_label.setTextColor_(Colors.on_surface_variant)
+        self._partial_label.setTextColor_(
+            Colors.on_surface if self._hint else Colors.on_surface_variant
+        )
         self._hint_label.setFont_(Fonts.label_small)
         self._hint_label.setTextColor_(Colors.on_surface_variant)
+        self._recording_label.setFont_(Fonts.numeric)
+        self._recording_label.setTextColor_(Colors.g_red)
         self._text_label.setFont_(Fonts.label)
         self._text_label.setTextColor_(
             Colors.on_error_container if self._state == ERROR else Colors.on_surface
@@ -667,21 +1209,25 @@ class OverlayController:
         self._tint.layer().setBackgroundColor_(
             cg(Colors.error_container.colorWithAlphaComponent_(ERROR_TINT_ALPHA))
         )
+        self._hover_view.layer().setBackgroundColor_(cg(Colors.on_surface_alpha(StateLayer.HOVER)))
 
     def _configure_content(self):
         state = self._state
         self._tint.setHidden_(state != ERROR)
         self._check_view.setHidden_(state != SUCCESS)
         self._icon.setHidden_(True)
+        self._accessory.setHidden_(True)
         self._hint_label.setHidden_(True)
         self._text_label.setHidden_(True)
         self._partial_label.setHidden_(True)
         self._timer_label.setHidden_(True)
+        self._recording_label.setHidden_(True)
 
         if state in (LISTENING, PROCESSING):
-            self._partial_label.setStringValue_(self._partial)
-            self._partial_label.setHidden_(not self._partial)
+            self._sync_partial_label()
             self._refresh_timer_label()
+            if state == LISTENING:
+                self._configure_accessory()
         elif state == RECALL:
             self._text_label.setStringValue_(self._message)
             self._text_label.setHidden_(False)
@@ -696,6 +1242,21 @@ class OverlayController:
             self._text_label.setHidden_(False)
             self._set_icon(Pill.ERROR_SYMBOL, Pill.ERROR_SYMBOL_SIZE, Colors.on_error_container)
 
+    def _configure_accessory(self):
+        if self._recording:
+            name, size, color = Pill.STOP_SYMBOL, Pill.STOP_SYMBOL_SIZE, Colors.g_red
+            self._recording_label.setStringValue_(pill_layout.format_clock(self._recording_elapsed))
+            self._recording_label.setHidden_(False)
+        else:
+            name, size, color = Pill.ATTACH_SYMBOL, Pill.ATTACH_SYMBOL_SIZE, Colors.on_surface_variant
+        image = _symbol_image(name, size, color)
+        if image is None:
+            return
+        self._accessory.setImage_(image)
+        self._accessory.setContentTintColor_(color)
+        self._accessory.setFrameSize_(image.size())
+        self._accessory.setHidden_(False)
+
     def _set_icon(self, name, size, color):
         image = _symbol_image(name, size, color)
         if image is None:
@@ -709,20 +1270,61 @@ class OverlayController:
     def _refresh_timer_label(self):
         show = self._elapsed >= Pill.TIMER_VISIBLE_AFTER and self._state in (LISTENING, PROCESSING)
         if show:
-            seconds = int(self._elapsed)
-            self._timer_label.setStringValue_("%d:%02d" % (seconds // 60, seconds % 60))
+            self._timer_label.setStringValue_(pill_layout.format_clock(self._elapsed))
         self._timer_label.setHidden_(not show)
 
+    # -- chips -------------------------------------------------------------
+
+    def _build_chips(self):
+        """Recreate the tray's chips for the current state. No layout."""
+        for chip in self._chips:
+            chip.view.removeFromSuperview()
+        chips = []
+        if self._state in (LISTENING, PROCESSING):
+            removable = self._state == LISTENING
+            for attachment_id, kind, label in self._attachments:
+                symbol = Chips.ATTACHMENT_SYMBOL.get(kind, "paperclip")
+                chips.append(_Chip(TARGET_CHIP, attachment_id, symbol, label, removable))
+        if self._state == LISTENING and self._options_open and not self._recording and not self._capturing:
+            for kind, symbol, title in Chips.OPTIONS:
+                tint = Colors.g_red if kind == "video" else None
+                chips.append(_Chip(TARGET_OPTION, kind, symbol, title, False, tint))
+        for chip in chips:
+            self._root.addSubview_(chip.view)
+        self._chips = chips
+        self._tray = pill_layout.flow([chip.width for chip in chips])
+        self._hover = None
+
+    def _rebuild_tray(self):
+        self._build_chips()
+        if self._visible:
+            self._reflow(force=True)
+            self._update_hover(NSEvent.mouseLocation())
+
     # -- width -------------------------------------------------------------
+
+    def _accessory_width(self):
+        if self._accessory.isHidden():
+            return 0.0
+        width = self._accessory.frame().size.width
+        if not self._recording_label.isHidden():
+            width += Pill.ACCESSORY_LABEL_GAP + _text_width(self._recording_label)
+        return width
 
     def _width_for_state(self):
         state = self._state
         if state == SUCCESS:
             return Pill.WIDTH_SUCCESS
-        if state == LISTENING:
-            return Pill.WIDTH_WITH_TEXT if self._partial else Pill.WIDTH_LISTENING
-        if state == PROCESSING:
-            return Pill.WIDTH_WITH_TEXT if self._partial else Pill.WIDTH_PROCESSING_BARE
+        if state in (LISTENING, PROCESSING, HIDDEN):
+            bare = 2 * Pill.PADDING_H + Waveform.TOTAL_WIDTH
+            if not self._timer_label.isHidden():
+                bare += _text_width(self._timer_label) + Pill.CONTENT_SPACING
+            accessory = self._accessory_width() if state == LISTENING else 0.0
+            if accessory:
+                bare += Pill.CONTENT_SPACING + accessory
+            if self._partial or self._hint:
+                return max(Pill.WIDTH_WITH_TEXT, bare)
+            return max(Pill.WIDTH_PROCESSING_BARE, bare)
         if state == RECALL:
             icon = self._icon.frame().size.width if not self._icon.isHidden() else 0.0
             content = (
@@ -739,7 +1341,7 @@ class OverlayController:
             icon = self._icon.frame().size.width if not self._icon.isHidden() else 0.0
             content = icon + (Spacing.XS if icon else 0.0) + _text_width(self._text_label)
             return min(Pill.WIDTH_MAX, 2 * Pill.PADDING_H + content)
-        return Pill.WIDTH_LISTENING
+        return Pill.WIDTH_PROCESSING_BARE
 
     def _retarget_width(self, width, animate):
         self._target_width = width
@@ -753,34 +1355,99 @@ class OverlayController:
         self._width, self._width_velocity = Motion.step(
             self._width, self._target_width, self._width_velocity, dt, Motion.DEFAULT_SPATIAL
         )
+        if abs(self._width - self._target_width) < 0.05 and abs(self._width_velocity) < 0.5:
+            self._width, self._width_velocity = self._target_width, 0.0
         return True
 
-    # -- layout ------------------------------------------------------------
+    # -- placement ---------------------------------------------------------
 
-    def _layout(self, force=False):
+    def _tick(self):
+        self._step_width(1.0 / Pill.FOLLOW_HZ)
+        point = NSEvent.mouseLocation()
+        if not self._pinned:
+            self._update_rest(point.x, point.y)
+        self._reflow()
+        self._update_hover(point)
+
+    def _update_rest(self, x, y):
+        """Follow the pointer, but let it walk up to a pill that has stopped."""
+        now = CFAbsoluteTimeGetCurrent()
+        moved = abs(x - self._last_mouse[0]) > 0.5 or abs(y - self._last_mouse[1]) > 0.5
+        self._last_mouse = (x, y)
+        if moved:
+            self._last_move = now
+        if self._resting:
+            capsule = self._placement.capsule if self._placement is not None else None
+            if (
+                self._interactive()
+                and capsule is not None
+                and contains(inflate(capsule, Metrics.REST_SLACK), x, y)
+            ):
+                return
+            self._resting = False
+        self._follow_point = (x, y)
+        if self._interactive() and not moved and now - self._last_move >= Metrics.REST_DWELL:
+            self._resting = True
+
+    def _compute_placement(self):
         width = round(self._width, 1)
-        key = (
-            self._state,
-            width,
-            self._flipped,
-            self._partial_label.isHidden(),
-            self._timer_label.isHidden(),
-            self._icon.isHidden(),
-        )
-        if not force and key == self._last_layout:
-            return
-        self._last_layout = key
+        if self._pinned:
+            screen = _screen_for_point(NSMakePoint(self._pin_x, self._pin_y + Pill.HEIGHT / 2.0))
+            if screen is None:
+                return None
+            return pill_layout.place_pinned(
+                self._pin_x,
+                self._pin_y,
+                self._flipped,
+                width,
+                self._tray.width,
+                self._tray.height,
+                _rect_tuple(screen.visibleFrame()),
+            )
+        x, y = self._follow_point
+        screen = _screen_for_point(NSMakePoint(x, y))
+        if screen is None:
+            return None
+        return pill_layout.place_following(x, y, width, _rect_tuple(screen.visibleFrame()))
 
-        height = Pill.HEIGHT
-        capsule_x = (
-            Pill.PANEL_WIDTH - Pill.PANEL_MARGIN - width if self._flipped else Pill.PANEL_MARGIN
-        )
+    def _reflow(self, force=False):
+        """Place the panel, the capsule and the chips for this frame."""
+        placement = self._compute_placement()
+        if placement is None:
+            return
+        if not force and placement == self._placement:
+            return
+        self._placement = placement
+        if not self._pinned:
+            self._flipped = placement.flipped
+
+        frame = pill_layout.panel_frame(placement)
         CATransaction.begin()
         CATransaction.setDisableActions_(True)
-        self._capsule.setFrame_(NSMakeRect(capsule_x, Pill.CAPSULE_Y, width, height))
+        if frame != self._frame:
+            previous, self._frame = self._frame, frame
+            if previous is not None and previous[2:] == frame[2:]:
+                self._panel.setFrameOrigin_(NSMakePoint(frame[0], frame[1]))
+            else:
+                self._panel.setFrame_display_(NSMakeRect(*frame), True)
+        # AppKit pixel-aligns window frames; measure from where the panel
+        # really is, or the drawing drifts off the hit rectangles.
+        origin = self._panel.frame().origin
+        self._layout(placement, (origin.x, origin.y))
+        if placement.tray is not None:
+            tray_x, tray_y = placement.tray[0], placement.tray[1]
+            for chip, (dx, dy) in zip(self._chips, self._tray.origins):
+                chip.place(tray_x + dx, tray_y + dy, origin.x, origin.y)
+        CATransaction.commit()
+
+    def _layout(self, placement, frame):
+        """Lay the capsule's content out. Caller holds the CATransaction."""
+        cx, cy, width, height = placement.capsule
+        self._capsule.setFrame_(NSMakeRect(cx - frame[0], cy - frame[1], width, height))
         bounds = NSMakeRect(0, 0, width, height)
         self._effect.setFrame_(bounds)
         self._tint.setFrame_(bounds)
+        self._hover_view.setFrame_(bounds)
         self._capsule.layer().setShadowPath_(
             _capsule_path(width, height, Pill.RADIUS if self._state != SUCCESS else height / 2.0)
         )
@@ -803,7 +1470,26 @@ class OverlayController:
                 )
             )
             x += Waveform.TOTAL_WIDTH + Pill.CONTENT_SPACING
-            available = max(0.0, width - Pill.PADDING_H - x)
+            right = width - Pill.PADDING_H
+            accessory = self._accessory_width() if state == LISTENING else 0.0
+            if accessory:
+                right -= accessory
+                icon_size = self._accessory.frame().size
+                self._accessory.setFrameOrigin_(
+                    NSMakePoint(right, (height - icon_size.height) / 2.0)
+                )
+                if not self._recording_label.isHidden():
+                    label_width = _text_width(self._recording_label)
+                    self._recording_label.setFrame_(
+                        _centered(
+                            right + icon_size.width + Pill.ACCESSORY_LABEL_GAP,
+                            label_width,
+                            self._recording_label,
+                            height,
+                        )
+                    )
+                right -= Pill.CONTENT_SPACING
+            available = max(0.0, right - x)
             self._partial_label.setFrame_(_centered(x, available, self._partial_label, height))
         elif state == RECALL:
             x = Pill.PADDING_H
@@ -836,35 +1522,30 @@ class OverlayController:
                 NSMakeRect((width - box) / 2.0, (height - box) / 2.0, box, box)
             )
             self._check.setPath_(_checkmark_path(box))
-        CATransaction.commit()
 
-    # -- mouse follow ------------------------------------------------------
+    # -- hover -------------------------------------------------------------
 
-    def _tick(self):
-        if self._step_width(1.0 / Pill.FOLLOW_HZ):
-            self._layout()
-        self._follow()
-
-    def _follow(self):
-        width = round(self._width, 1)
-        point = NSEvent.mouseLocation()
-        screen = _screen_for_point(point)
-        if screen is None:
+    def _update_hover(self, point):
+        """Highlight what is under the pointer, and take clicks only there."""
+        target = None
+        if point is not None and self._interactive():
+            target = self.target_at(point.x, point.y)
+        # Mid-press the window must keep its mouse events even if the pointer
+        # slips off the capsule (a drag clamped at a screen edge), or the
+        # mouse-up would go to the app beneath.
+        self._set_ignoring_mouse(target is None and self._press is None)
+        if target == self._hover:
             return
-        visible = screen.visibleFrame()
-        anchor_x, anchor_y, flipped = anchor_for(
-            point.x, point.y, width, _rect_tuple(visible)
-        )
+        self._hover = target
+        self._hover_view.setHidden_(target is None or target[0] != TARGET_CAPSULE)
+        for chip in self._chips:
+            mine = target is not None and target[1] == chip.key and target[0] != TARGET_CAPSULE
+            chip.set_hover(target[0] if mine else None)
 
-        if flipped != self._flipped:
-            self._flipped = flipped
-            self._layout(force=True)
-        capsule_x = (
-            Pill.PANEL_WIDTH - Pill.PANEL_MARGIN - width if self._flipped else Pill.PANEL_MARGIN
-        )
-        self._panel.setFrameOrigin_(
-            NSMakePoint(anchor_x - capsule_x, anchor_y - Pill.CAPSULE_Y)
-        )
+    def _set_ignoring_mouse(self, ignoring):
+        if ignoring != self._ignoring_mouse:
+            self._ignoring_mouse = ignoring
+            self._panel.setIgnoresMouseEvents_(ignoring)
 
     # -- animations --------------------------------------------------------
 
@@ -980,25 +1661,15 @@ def _rect_tuple(rect):
     return (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
 
 
-def anchor_for(mouse_x, mouse_y, width, visible):
-    """Where the capsule's bottom-left corner goes, in screen coordinates.
-
-    Pure so it can be reasoned about (and tested) without a mouse: anchor
-    below-right of the pointer, flip to the left when the pill would overflow
-    the right edge, then clamp the whole capsule into ``visible``
-    (x, y, w, h — the containing screen's visibleFrame).
-
-    Returns ``(x, y, flipped)``.
-    """
-    vx, vy, vw, vh = visible
-    x = mouse_x + Pill.ANCHOR_DX
-    y = mouse_y - Pill.ANCHOR_DY - Pill.HEIGHT
-    flipped = x + width > vx + vw
-    if flipped:
-        x = mouse_x - Pill.ANCHOR_DX - width
-    x = max(vx, min(vx + vw - width, x))
-    y = max(vy, min(vy + vh - Pill.HEIGHT, y))
-    return x, y, flipped
+def _state_layer(bounds, radius):
+    """A hidden hover overlay: on-surface at the M3 hover opacity."""
+    view = NSView.alloc().initWithFrame_(bounds)
+    view.setWantsLayer_(True)
+    view.layer().setCornerRadius_(radius)
+    view.layer().setBackgroundColor_(cg(Colors.on_surface_alpha(StateLayer.HOVER)))
+    view.setAutoresizingMask_(18)  # width | height sizable
+    view.setHidden_(True)
+    return view
 
 
 def _centered(x, width, field, height):

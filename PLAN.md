@@ -2,7 +2,7 @@
 
 A menu-bar dictation app for macOS in Python. Tap a hotkey, speak, watch the live
 transcript in a pill that follows the mouse, tap again to paste the polished text
-at the cursor. Always uses Gemini 3.5 Transcribe Live in SMART mode.
+at the cursor. Always uses Gemini 3.5 Transcribe Live in VERBATIM mode.
 
 Design (colors, geometry, motion) is ported from the Jot reference app; the
 relevant Jot sources are checked out at `reference/jot/` (read-only, Apache-2.0).
@@ -74,18 +74,19 @@ files before writing this module.
   ```json
   {"setup": {"model": "models/gemini-3.5-transcribe-live",
              "generationConfig": {"responseModalities": ["TEXT"]},
-             "inputAudioTranscription": {"mode": "SMART"},
+             "inputAudioTranscription": {"mode": "VERBATIM"},
              "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}}}}
   ```
-  SMART is hard-coded; there is no verbatim option in this app. **Never add
-  `languageCodes`** (Jot found it silently disables SMART).
+  VERBATIM is hard-coded: the transcript is what was said. **Never add
+  `languageCodes`** (Jot found it silently changes the mode).
 - `audio_frame(pcm: bytes) -> dict` → `{"realtimeInput": {"audio": {"data": b64, "mimeType": AUDIO_MIME}}}`
 - `activity_start_frame()` / `activity_end_frame()` → `{"realtimeInput": {"activityStart": {}}}` / `{"activityEnd": {}}`
 - `decode(raw: str|bytes) -> LiveEvent | None` where `LiveEvent` is a small
-  dataclass/enum: `SetupComplete`, `Partial(text)`, `Final(text)`, `GoAway`,
-  `Failed(message)`. Accept both camelCase and snake_case keys. Check
-  `interimInputTranscription` **before** `inputTranscription`. Unknown frames →
-  `None` (never raise).
+  dataclass/enum: `SetupComplete`, `Partial(text)`, `Final(text)`, `TurnOver`,
+  `GoAway`, `Failed(message)`. Accept both camelCase and snake_case keys. Check
+  `interimInputTranscription` **before** `inputTranscription`, and
+  `voiceActivity: ACTIVITY_END` (`TurnOver`) last. Unknown frames → `None`
+  (never raise).
 
 ### LiveSession (asyncio, one WebSocket per dictation)
 
@@ -107,6 +108,8 @@ files before writing this module.
   (≤2s), then wait until at least one final arrives or the deadline passes;
   close; return `" ".join(finals).strip()`. Raise `LiveError` with a
   human-readable reason if nothing usable arrived or audio was dropped.
+  A turn without speech gets no final, only `TurnOver`: if no partial was ever
+  heard, return `""` 0.5 s after it instead of waiting out the deadline.
 - `abort()`: idempotent teardown without waiting.
 - Callbacks (`on_partial`, `on_error`) are invoked on the asyncio thread; the
   coordinator hops to main.
@@ -119,7 +122,7 @@ wrappers the coordinator uses:
   immediately; connection happens in the background; audio may be enqueued
   right away).
 - `handle.enqueue(pcm)`, `handle.finish(callback)` (callback gets
-  `(text, error)`), `handle.abort()`.
+  `(text, error)`, always and exactly once), `handle.abort()`.
 
 ## 2. Audio (`audio.py`)
 
@@ -188,7 +191,14 @@ processing/inserting so Esc is still intercepted and routed as `CANCEL` then.
   through unchanged.
 - Ignore events whose `kCGEventSourceUserData == SYNTHETIC_TAG` (our own ⌘V).
 - Re-enable on `kCGEventTapDisabledByTimeout` / `ByUserInput`; poll
-  `CGEventTapIsEnabled` every 5 s.
+  `CGEventTapIsEnabled` every 5 s. The hotkey counts as released afterwards:
+  its key-up may have been missed.
+- `stop()` destroys the tap (`CFMachPortInvalidate`). macOS reports our own
+  disabling as `ByUserInput` too, and a tap that is revived with nobody serving
+  it swallows the next keystroke in any app.
+- The grammar only sees keys, so it is told when a dictation starts or ends
+  without one: `reset()` (refused start, connection error, menu, 10-minute cap)
+  and `assume_recording()` (menu). Otherwise the next tap would do nothing.
 - Intents are delivered via a callback on the tap thread; the coordinator hops
   to main.
 - `start() -> bool` returns False when the tap could not be created
@@ -215,7 +225,11 @@ Read `reference/jot/JotCore/Sources/InsertionEngine/PasteInserter.swift`.
    QWERTY; add a TODO for layout lookup.)
 4. Schedule restore after **2.5 s** (`RESTORE_DELAY = 2.5`): restore the
    snapshot only if `changeCount` is unchanged and our marker is still present.
-   A new `paste()` cancels a pending restore.
+   A new `paste()` cancels a pending restore and takes over its snapshot, so
+   the user's own clipboard comes back after the last of several.
+5. ⌘Vs are at least 0.6 s apart (`PASTE_GAP`); a `paste()` that comes sooner
+   waits its turn. The next write would otherwise replace the last before the
+   app has read it.
 - `copy_only(text)` for the fallback ("Copied — press ⌘V").
 
 ## 5. History (`history.py`)
@@ -397,7 +411,23 @@ grid; corner radius 12 for grouped boxes.
 
 ## 10. Coordinator (`coordinator.py`) — the behaviour contract
 
-States: `IDLE`, `LISTENING`, `PROCESSING`, `INSERTING`, `RECALL`.
+States: `IDLE`, `LISTENING`, `PROCESSING`, `INSERTING`, `RECALL`. They describe
+the pill, which belongs to the newest dictation.
+
+**Dictations overlap.** FINALIZE puts a dictation in a queue (`_pending`) until
+its text has landed, and the next may start at once. The invariants:
+
+- *Every tap counts.* A tap stops the dictation that is listening, or else it
+  starts one. BEGIN is accepted in every state but LISTENING, where it means
+  that the grammar lost track, and stops.
+- *Ended means kept.* Only Esc or a cancel while the pill says "processing"
+  discards ended dictations (all of them). Cancelling the one being spoken, a
+  refused start or a dropped connection never does.
+- *In the order spoken.* A transcript that overtakes an earlier one waits.
+- *Quietly.* A dictation that lands while a newer one has the pill leaves the
+  pill alone; only bad news is shown, as a hint beside the waveform.
+- *Not into a recording.* While the newer one is recording the screen, finished
+  text waits for the recording to stop.
 
 - `BEGIN` (from grammar) or menu "Start Dictation":
   1. If no API key → `overlay.show_error("Set GEMINI_API_KEY and relaunch")`; stay IDLE; tell engine `reset()`.
@@ -416,14 +446,17 @@ States: `IDLE`, `LISTENING`, `PROCESSING`, `INSERTING`, `RECALL`.
     `overlay.show_success()` else `paste.copy_only(text)` +
     `overlay.show_notice("Copied — press ⌘V to paste")`; → IDLE;
     `engine.set_session_active(False)`.
-- `RECALL` (grammar, after its own `CANCEL`): `text = history.last()`; if none →
+- `RECALL` (grammar, after its own `CANCEL`): ignored while a transcript is
+  pending, since that is the last one and it is about to land by itself;
+  otherwise `text = history.last()`; if none →
   `overlay.show_notice("No transcript yet")`, → IDLE; else
   `overlay.show_recall(text)`, → RECALL.
 - `PASTE_RECALL` in RECALL: `overlay.hide()`, `paste.paste(text)`, success
   badge, → IDLE. Menu "Paste Last Transcript" does the same from IDLE.
 - `CANCEL` (Esc) in any non-idle state: abort audio + `handle.abort()`, cancel
   timers, `overlay.hide()`, status `idle`, → IDLE. In PROCESSING this discards
-  the pending transcript (the user asked to get out). Nothing is pasted.
+  the pending transcripts (the user asked to get out). Nothing is pasted. In
+  LISTENING with earlier dictations pending, the pill goes back to those.
 - `ABORT_ACCIDENTAL`: same as CANCEL but silent (no animation hold).
 - Recording cap: at 10 min elapsed, auto-`FINALIZE` (the Live session's own
   cap) and show notice "Stopped at 10 minutes".
@@ -453,3 +486,41 @@ States: `IDLE`, `LISTENING`, `PROCESSING`, `INSERTING`, `RECALL`.
 
 Sounds/earcons, onboarding, dictionary/custom vocabulary, launch-at-login,
 batch fallback via FLAC, secure-field detection, per-app tone, a .app bundle.
+
+
+## 13. Captures (added after the original spec)
+
+Supersedes §7 where they disagree: the pill is compact (28 pt tall, chips 22 pt),
+takes clicks, and can be dragged: a press that moves more than 4 pt pins the
+pill and carries it with the pointer, and its release is not a click.
+
+- **Pill as a control** (`overlay.py`, arithmetic in `pill_layout.py`). The
+  panel ignores mouse events except while the pointer is over the capsule or a
+  chip. The pill *rests* after the pointer has been still 0.18 s so it can be
+  reached, and a click *pins* it. Pinned, it opens a tray of chips: the options
+  **Screenshot** / **Record**, plus one removable chip per finished capture.
+  The tray goes below the capsule, above it when there is no room, and
+  re-aligns horizontally — nothing may ever be clipped by a screen edge.
+- **Area selection** (`screen_ui.AreaSelector`): a dimmed, non-activating
+  window on the pointer's screen; drag for a rectangle, click for the whole
+  screen. Esc is delivered by the event tap (`ESC_HOOKED`).
+- **Capture** (`capture.py`): ScreenCaptureKit. Stills via
+  `SCScreenshotManager`, video via `SCStream` + `SCRecordingOutput` (H.264
+  MP4, 30 fps, no audio). The pill's window is excluded; the system cursor is
+  left out (`showsCursor = False`).
+- **Recording chrome**: a red frame outside the region (`RegionFrame`) and a
+  red dot with a fading tail in place of the cursor (`PointerTrail`), which
+  *is* captured. The pill docks outside the region and shows a stop button and
+  timer; the menu bar gains a red stop item. Any of them, or FINALIZE, stops.
+- **Esc while recording passes through** to the frontmost app
+  (`ESC_PASSES_THROUGH`); it never cancels. Before and after, Esc cancels as
+  in §10, and a cancel deletes the session's captures.
+- **Insertion** (`paste.py`): the transcript's ⌘V, then 0.6 s later a second
+  ⌘V with the captures as `public.file-url` items; the clipboard is restored
+  2.5 s after the last one. FINALIZE waits for a recording's file to be
+  finalised before pasting. Captures with no speech paste on their own. A
+  capture belongs to the dictation it was made in, even if its file is only
+  ready once the next one has started.
+- **Tests**: `tests/test_pill_layout.py`, `test_capture.py`,
+  `test_coordinator_capture.py`, `test_screen_ui.py`; real-device tests in
+  `tests/e2e/` (opt-in, `tools/run_e2e.sh`).

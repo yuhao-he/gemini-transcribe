@@ -114,13 +114,25 @@ class FakeEngine:
         self.session_active = None
         self.session_active_calls = []
         self.resets = 0
+        self.assumed = 0
+        self.escape_policy = "cancels"
+        self.escape_hook = None
+        self.escape_policies = []
 
     def set_session_active(self, active):
         self.session_active = active
         self.session_active_calls.append(active)
 
+    def set_escape_policy(self, policy, hook=None):
+        self.escape_policy = policy
+        self.escape_hook = hook
+        self.escape_policies.append(policy)
+
     def reset(self):
         self.resets += 1
+
+    def assume_recording(self):
+        self.assumed += 1
 
 
 class FakePaste:
@@ -128,13 +140,17 @@ class FakePaste:
         self.result = result
         self.pasted = []
         self.copied = []
+        self.pasted_files = []
+        self.copied_files = []
 
-    def paste(self, text):
+    def paste(self, text, files=()):
         self.pasted.append(text)
+        self.pasted_files.append([str(path) for path in files])
         return self.result
 
-    def copy_only(self, text):
+    def copy_only(self, text, files=()):
         self.copied.append(text)
+        self.copied_files.append([str(path) for path in files])
 
 
 class FakeOverlay:
@@ -179,6 +195,33 @@ class FakeOverlay:
     def hide(self, animated=True):
         self._record("hide", animated)
 
+    # -- captures ------------------------------------------------------------
+
+    def show_hint(self, text, seconds=4.0):
+        self._record("hint", text)
+
+    def set_capturing(self, capturing):
+        self._record("capturing", capturing)
+
+    def set_recording(self, recording):
+        self._record("recording", recording)
+
+    def update_recording_elapsed(self, seconds):
+        self._record("recording_elapsed", seconds)
+
+    def add_attachment(self, attachment_id, kind, label):
+        self._record("attach", attachment_id, kind, label)
+
+    def remove_attachment(self, attachment_id):
+        self._record("detach", attachment_id)
+
+    def dock_outside(self, region):
+        self._record("dock", tuple(region))
+        return True
+
+    def window_numbers(self):
+        return [4242]
+
     # -- helpers -----------------------------------------------------------
 
     @property
@@ -197,6 +240,7 @@ class FakeStatus:
         self.state = None
         self.text = None
         self.dictating = None
+        self.recording = False
         self.states = []
 
     def set_state(self, state):
@@ -208,6 +252,9 @@ class FakeStatus:
 
     def set_dictating(self, dictating):
         self.dictating = dictating
+
+    def set_recording(self, recording):
+        self.recording = recording
 
 
 class Clock:
@@ -572,16 +619,24 @@ def test_fatal_live_error_while_listening_ends_the_session(app):
 # --------------------------------------------------------------------------
 
 
-def test_second_begin_while_listening_is_ignored(app):
-    app.coordinator.handle_intent(Intent.BEGIN)
-    handle = app.live.handle
+def test_a_second_begin_never_opens_a_second_session(app):
+    app.coordinator.begin()
+    app.coordinator.begin()
 
+    assert len(app.live.handles) == 1
+    assert app.audio.starts == 1
+    assert app.state is State.LISTENING
+
+
+def test_a_tap_while_listening_stops_even_if_the_grammar_lost_track(app):
+    """The grammar thinks nothing is running, so it reports the tap as BEGIN."""
+    app.coordinator.handle_intent(Intent.BEGIN)
     app.coordinator.handle_intent(Intent.BEGIN)
 
     assert len(app.live.handles) == 1
-    assert app.live.handle is handle
-    assert app.audio.starts == 1
-    assert app.state is State.LISTENING
+    assert app.state is State.PROCESSING
+    assert app.live.handle.finish_calls == 1
+    assert app.engine.resets == 1  # and it is told that this one is over
 
 
 def test_finalize_from_idle_is_ignored(app):
@@ -605,7 +660,6 @@ def test_menu_toggle_starts_then_stops(app):
     assert app.state is State.LISTENING
     app.coordinator.toggle_dictation()
     assert app.state is State.PROCESSING
-    app.coordinator.toggle_dictation()  # a toggle mid-processing does nothing
     assert app.live.handle.finish_calls == 1
 
 

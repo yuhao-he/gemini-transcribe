@@ -2,6 +2,9 @@
 # Install into /opt/anaconda3/bin/python3 (see PLAN.md §0).
 pyobjc-framework-Cocoa>=10.0
 pyobjc-framework-Quartz>=10.0
+# Screenshots and screen recordings. Keep every pyobjc-* package at one version.
+pyobjc-framework-ScreenCaptureKit>=11.0
+pyobjc-framework-CoreMedia>=11.0
 websockets>=14
 sounddevice>=0.5
 numpy>=1.24
